@@ -122,7 +122,10 @@ export const packRules = pgTable('pack_rules', {
     .references(() => packs.id, { onDelete: 'cascade' }),
   ruleType: text('rule_type').notNull(),
   skuId: text('sku_id'),
+  label: text('label').notNull().default(''),
   matchValue: text('match_value').notNull(),
+  matchValues: jsonb('match_values').$type<string[]>().notNull().default([]),
+  allowedSkuIds: jsonb('allowed_sku_ids').$type<string[]>().notNull().default([]),
   requiredQty: integer('required_qty').notNull(),
 });
 
@@ -188,3 +191,25 @@ export const stockMovements = pgTable('stock_movements', {
   note: text('note').notNull().default(''),
   createdAt: text('created_at').notNull(),
 });
+
+export const criticalErrorLogs = pgTable('critical_error_logs', {
+  id: text('id').primaryKey(),
+  category: text('category').notNull(),
+  severity: text('severity').notNull().default('error'),
+  source: text('source').notNull().default(''),
+  message: text('message').notNull(),
+  stackTrace: text('stack_trace').notNull().default(''),
+  errorCode: text('error_code').notNull().default(''),
+  endpoint: text('endpoint').notNull().default(''),
+  httpStatus: integer('http_status'),
+  deviceType: text('device_type').notNull().default(''),
+  userAgent: text('user_agent').notNull().default(''),
+  affectedUser: text('affected_user').notNull().default(''),
+  pageUrl: text('page_url').notNull().default(''),
+  metadata: jsonb('metadata')
+    .$type<Record<string, string | number | boolean | null>>()
+    .notNull()
+    .default({}),
+  createdAt: text('created_at').notNull(),
+});
+

@@ -48,13 +48,16 @@ export interface SKU {
   updatedAt: string;
 }
 
-export type PackRuleType = 'sku' | 'brand' | 'category';
+export type PackRuleType = 'sku' | 'brand' | 'category' | 'custom';
 
 export interface PackRule {
   id: string;
   ruleType: PackRuleType;
   skuId?: string;
+  label?: string;
   matchValue: string;
+  matchValues?: string[];
+  allowedSkuIds?: string[];
   requiredQty: number;
   totalAvailablePool: number;
   matchingSkus: Array<{
@@ -64,6 +67,8 @@ export interface PackRule {
     name: string;
     flavor: string;
     weightGrams: number;
+    category: string;
+    unitCostCLP: number;
     expiresAt: string;
     stockDisponible: number;
   }>;
@@ -81,7 +86,10 @@ export interface Pack {
     id: string;
     ruleType: PackRuleType;
     skuId?: string;
+    label?: string;
     matchValue: string;
+    matchValues?: string[];
+    allowedSkuIds?: string[];
     requiredQty: number;
   }>;
   resolvedRules: PackRule[];
@@ -187,6 +195,15 @@ export interface StockMovement {
   createdAt: string;
 }
 
+export interface DailySalesPoint {
+  date: string;
+  label: string;
+  onlineCLP: number;
+  feriaCLP: number;
+  totalCLP: number;
+  operationsCount: number;
+}
+
 export interface DashboardMetrics {
   capitalCostCLP: number;
   potentialRetailCLP: number;
@@ -228,6 +245,7 @@ export interface DashboardMetrics {
     marginPct: number;
     count: number;
   };
+  salesHistory7d?: DailySalesPoint[];
   topSelling: Array<{
     skuId: string;
     label: string;
@@ -260,3 +278,25 @@ export interface DashboardMetrics {
     capitalAtRiskCLP: number;
   }>;
 }
+
+export type CriticalErrorCategory = 'auth' | 'network' | 'runtime';
+export type CriticalErrorSeverity = 'error' | 'warning';
+
+export interface CriticalErrorLog {
+  id: string;
+  category: CriticalErrorCategory;
+  severity: CriticalErrorSeverity;
+  source: string;
+  message: string;
+  stackTrace: string;
+  errorCode: string;
+  endpoint: string;
+  httpStatus: number | null;
+  deviceType: string;
+  userAgent: string;
+  affectedUser: string;
+  pageUrl: string;
+  metadata: Record<string, string | number | boolean | null>;
+  createdAt: string;
+}
+

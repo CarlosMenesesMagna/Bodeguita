@@ -18,6 +18,7 @@ import type {
   OrderRecord,
   PackRecord,
   PackRuleRecord,
+  PackRuleType,
   PackView,
   SKURecord,
   SKUView,
@@ -52,6 +53,44 @@ export function toSKUView(sku: SKURecord): SKUView {
   };
 }
 
+export function mapPackRuleRow(r: typeof packRules.$inferSelect): PackRuleRecord {
+  const ruleType = r.ruleType as PackRuleType;
+  const rawValues = Array.isArray(r.matchValues) ? r.matchValues : [];
+  const matchValues =
+    rawValues.length > 0
+      ? rawValues
+      : (ruleType === 'brand' || ruleType === 'category') && r.matchValue
+        ? [r.matchValue]
+        : [];
+  const allowedSkuIds = Array.isArray(r.allowedSkuIds) ? r.allowedSkuIds : [];
+  return {
+    id: r.id,
+    ruleType,
+    skuId: r.skuId ?? undefined,
+    label: r.label || undefined,
+    matchValue: r.matchValue,
+    matchValues,
+    allowedSkuIds,
+    requiredQty: r.requiredQty,
+  };
+}
+
+export function getRuleDisplayName(rule: PackRuleRecord): string {
+  if (rule.label && rule.label.trim()) return rule.label.trim();
+  if (rule.ruleType === 'sku') return rule.matchValue;
+  if (rule.ruleType === 'custom') {
+    const count = rule.allowedSkuIds?.length ?? 0;
+    return count > 0 ? `Selección personalizada (${count} productos)` : rule.matchValue;
+  }
+  const values =
+    rule.matchValues && rule.matchValues.length > 0
+      ? rule.matchValues
+      : rule.matchValue
+        ? [rule.matchValue]
+        : [];
+  return values.join(' + ') || rule.matchValue;
+}
+
 export function matchesPackRule(
   sku: Pick<SKURecord, 'id' | 'brand' | 'category'>,
   rule: PackRuleRecord
@@ -59,11 +98,28 @@ export function matchesPackRule(
   if (rule.ruleType === 'sku') {
     return Boolean(rule.skuId && sku.id === rule.skuId);
   }
-  const target = rule.matchValue.trim().toLowerCase();
-  if (rule.ruleType === 'brand') {
-    return sku.brand.trim().toLowerCase() === target;
+  const allowed = rule.allowedSkuIds ?? [];
+  if (rule.ruleType === 'custom') {
+    return allowed.includes(sku.id);
   }
-  return sku.category.trim().toLowerCase() === target;
+  if (allowed.length > 0 && !allowed.includes(sku.id)) {
+    return false;
+  }
+  const targets = (
+    rule.matchValues && rule.matchValues.length > 0
+      ? rule.matchValues
+      : rule.matchValue
+        ? [rule.matchValue]
+        : []
+  )
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (targets.length === 0) return false;
+  if (rule.ruleType === 'brand') {
+    return targets.includes(sku.brand.trim().toLowerCase());
+  }
+  return targets.includes(sku.category.trim().toLowerCase());
 }
 
 export function toPackView(pack: PackRecord, allSkus: SKURecord[]): PackView {
@@ -80,6 +136,7 @@ export function toPackView(pack: PackRecord, allSkus: SKURecord[]): PackView {
 
     return {
       ...rule,
+      label: getRuleDisplayName(rule),
       totalAvailablePool: pool,
       matchingSkus: matching.map((m) => ({
         skuId: m.id,
@@ -88,6 +145,8 @@ export function toPackView(pack: PackRecord, allSkus: SKURecord[]): PackView {
         name: m.name,
         flavor: m.flavor,
         weightGrams: m.weightGrams,
+        category: m.category,
+        unitCostCLP: m.unitCostCLP,
         expiresAt: m.expiresAt,
         stockDisponible: Math.max(0, m.stockDisponible),
       })),
@@ -251,7 +310,7 @@ export function computeOrderReservationPlan(params: {
             }
             if (remaining > 0) {
               throw new DomainError(
-                `Stock insuficiente para surtido FEFO de cuota ${rule.matchValue}: faltan ${remaining} u.`,
+                `Stock insuficiente para surtido FEFO de grupo "${getRuleDisplayName(rule)}": faltan ${remaining} u.`,
                 409
               );
             }
@@ -341,7 +400,7 @@ export function computeOrderReservationPlan(params: {
           const actual = ruleTotals.get(rule.id) ?? 0;
           if (actual !== expected) {
             throw new DomainError(
-              `La regla "${rule.matchValue}" exige exactamente ${expected} unidades (recibidas: ${actual}).`,
+              `El grupo "${getRuleDisplayName(rule)}" exige exactamente ${expected} unidades (recibidas: ${actual}).`,
               400
             );
           }
@@ -527,14 +586,23 @@ async function runSeedIfNeeded(): Promise<void> {
       ]);
 
       await tx.insert(packRules).values([
-        { id: 'rule-mizo-10', packId: 'pack-mizo-tika-20', ruleType: 'brand', skuId: null, matchValue: 'Mizo', requiredQty: 10 },
-        { id: 'rule-tika-10', packId: 'pack-mizo-tika-20', ruleType: 'brand', skuId: null, matchValue: 'Tika', requiredQty: 10 },
-        { id: 'rule-naranja-6', packId: 'pack-mixto-naranja-6', ruleType: 'sku', skuId: 'sku-mizo-blanco', matchValue: 'Mizo Tableta Arroz Bañado · Choco Naranja 100g', requiredQty: 6 },
-        { id: 'rule-mizo-extra-4', packId: 'pack-mixto-naranja-6', ruleType: 'brand', skuId: null, matchValue: 'Mizo', requiredQty: 4 },
-        { id: 'rule-tt-1', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-mizo-frambuesa', matchValue: 'Mizo Chocolate & Frambuesa 30g', requiredQty: 4 },
-        { id: 'rule-tt-2', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-mizo-manjar', matchValue: 'Mizo Chocolate Leche Manjar 30g', requiredQty: 3 },
-        { id: 'rule-tt-3', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-underfive-cacao', matchValue: 'Underfive Cacao Avellana 45g', requiredQty: 2 },
-        { id: 'rule-tt-4', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-tika-nativa', matchValue: 'Tika Sal de Mar Cahuil 135g', requiredQty: 1 },
+        {
+          id: 'rule-mizo-tika-20',
+          packId: 'pack-mizo-tika-20',
+          ruleType: 'brand',
+          skuId: null,
+          label: '20 unidades entre Mizo y Tika',
+          matchValue: 'Mizo + Tika',
+          matchValues: ['Mizo', 'Tika'],
+          allowedSkuIds: [],
+          requiredQty: 20,
+        },
+        { id: 'rule-naranja-6', packId: 'pack-mixto-naranja-6', ruleType: 'sku', skuId: 'sku-mizo-blanco', label: 'Mizo Tableta Arroz Bañado · Choco Naranja 100g', matchValue: 'Mizo Tableta Arroz Bañado · Choco Naranja 100g', matchValues: [], allowedSkuIds: [], requiredQty: 6 },
+        { id: 'rule-mizo-extra-4', packId: 'pack-mixto-naranja-6', ruleType: 'brand', skuId: null, label: 'Mizo a elección', matchValue: 'Mizo', matchValues: ['Mizo'], allowedSkuIds: [], requiredQty: 4 },
+        { id: 'rule-tt-1', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-mizo-frambuesa', label: '', matchValue: 'Mizo Chocolate & Frambuesa 30g', matchValues: [], allowedSkuIds: [], requiredQty: 4 },
+        { id: 'rule-tt-2', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-mizo-manjar', label: '', matchValue: 'Mizo Chocolate Leche Manjar 30g', matchValues: [], allowedSkuIds: [], requiredQty: 3 },
+        { id: 'rule-tt-3', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-underfive-cacao', label: '', matchValue: 'Underfive Cacao Avellana 45g', matchValues: [], allowedSkuIds: [], requiredQty: 2 },
+        { id: 'rule-tt-4', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-tika-nativa', label: '', matchValue: 'Tika Sal de Mar Cahuil 135g', matchValues: [], allowedSkuIds: [], requiredQty: 1 },
       ]);
 
       await tx.insert(orders).values([
@@ -1004,16 +1072,27 @@ export async function archiveSKU(id: string, force = false): Promise<void> {
         }
       }
 
-      // Quitar reglas de packs que dependían de este SKU específico; si un pack queda sin reglas, desactivarlo
-      const impactedRules = await tx.select().from(packRules).where(eq(packRules.skuId, id));
-      if (impactedRules.length > 0) {
-        const impactedPackIds = Array.from(new Set(impactedRules.map((r) => r.packId)));
-        await tx.delete(packRules).where(eq(packRules.skuId, id));
-        for (const packId of impactedPackIds) {
-          const remaining = await tx.select().from(packRules).where(eq(packRules.packId, packId));
-          if (remaining.length === 0) {
-            await tx.update(packs).set({ active: false }).where(eq(packs.id, packId));
+      // Quitar o depurar reglas de packs que dependían de este SKU específico; si un pack queda sin reglas, desactivarlo
+      const impactedPackIds = new Set<string>();
+      const allRuleRows = await tx.select().from(packRules);
+      for (const r of allRuleRows) {
+        if (r.skuId === id) {
+          impactedPackIds.add(r.packId);
+          await tx.delete(packRules).where(eq(packRules.id, r.id));
+        } else if (Array.isArray(r.allowedSkuIds) && r.allowedSkuIds.includes(id)) {
+          impactedPackIds.add(r.packId);
+          const nextAllowed = r.allowedSkuIds.filter((s) => s !== id);
+          if (nextAllowed.length === 0) {
+            await tx.delete(packRules).where(eq(packRules.id, r.id));
+          } else {
+            await tx.update(packRules).set({ allowedSkuIds: nextAllowed }).where(eq(packRules.id, r.id));
           }
+        }
+      }
+      for (const packId of impactedPackIds) {
+        const remaining = await tx.select().from(packRules).where(eq(packRules.packId, packId));
+        if (remaining.length === 0) {
+          await tx.update(packs).set({ active: false }).where(eq(packs.id, packId));
         }
       }
 
@@ -1106,13 +1185,7 @@ async function fetchPacksWithRules(includeInactive: boolean): Promise<PackRecord
   const rulesByPack = new Map<string, PackRuleRecord[]>();
   for (const r of ruleRows) {
     const arr = rulesByPack.get(r.packId) || [];
-    arr.push({
-      id: r.id,
-      ruleType: r.ruleType as 'sku' | 'brand' | 'category',
-      skuId: r.skuId ?? undefined,
-      matchValue: r.matchValue,
-      requiredQty: r.requiredQty,
-    });
+    arr.push(mapPackRuleRow(r));
     rulesByPack.set(r.packId, arr);
   }
 
@@ -1142,12 +1215,116 @@ export async function listPackViews(includeInactive: boolean): Promise<PackView[
   }
 }
 
+export interface PackRuleInput {
+  id?: string;
+  ruleType: PackRuleType;
+  skuId?: string;
+  label?: string;
+  matchValue?: string;
+  matchValues?: string[];
+  allowedSkuIds?: string[];
+  requiredQty: number;
+}
+
+function normalizePackRuleInputs(
+  rawRules: PackRuleInput[],
+  activeSkus: SKURecord[],
+  preserveIds = false
+): PackRuleRecord[] {
+  const activeSkuSet = new Set(activeSkus.map((s) => s.id));
+  return rawRules.map((r) => {
+    const requiredQty = Math.round(Number(r.requiredQty));
+    if (!Number.isInteger(requiredQty) || requiredQty <= 0) {
+      throw new DomainError('Cada grupo/regla debe tener una cantidad requerida entera mayor a 0.', 400);
+    }
+    const id = preserveIds && r.id ? r.id : `rule-${crypto.randomUUID().slice(0, 8)}`;
+
+    if (r.ruleType === 'sku') {
+      const sku = activeSkus.find((s) => s.id === r.skuId);
+      if (!sku) throw new DomainError('Uno de los SKUs específicos seleccionados no existe.', 400);
+      const skuDesc = `${sku.brand} ${sku.name} · ${sku.flavor} ${sku.weightGrams}g`;
+      return {
+        id,
+        ruleType: 'sku',
+        skuId: sku.id,
+        label: r.label?.trim() || skuDesc,
+        matchValue: skuDesc,
+        matchValues: [],
+        allowedSkuIds: [],
+        requiredQty,
+      };
+    }
+
+    if (r.ruleType === 'custom') {
+      const allowedSkuIds = Array.from(
+        new Set((r.allowedSkuIds || []).filter((sid) => activeSkuSet.has(sid)))
+      );
+      if (allowedSkuIds.length === 0) {
+        throw new DomainError(
+          'Un grupo de selección manual debe incluir al menos un producto válido.',
+          400
+        );
+      }
+      const label = r.label?.trim() || `Selección personalizada (${allowedSkuIds.length} productos)`;
+      return {
+        id,
+        ruleType: 'custom',
+        label,
+        matchValue: `${allowedSkuIds.length} SKUs habilitados`,
+        matchValues: [],
+        allowedSkuIds,
+        requiredQty,
+      };
+    }
+
+    if (r.ruleType !== 'brand' && r.ruleType !== 'category') {
+      throw new DomainError('Tipo de regla inválido.', 400);
+    }
+
+    const matchValues = Array.from(
+      new Set(
+        (r.matchValues && r.matchValues.length > 0
+          ? r.matchValues
+          : r.matchValue
+            ? [r.matchValue]
+            : []
+        )
+          .map((v) => v.trim())
+          .filter(Boolean)
+      )
+    );
+    if (matchValues.length === 0) {
+      throw new DomainError(
+        `Debe elegir al menos una ${r.ruleType === 'brand' ? 'marca' : 'categoría'} para el grupo.`,
+        400
+      );
+    }
+
+    const allowedSkuIds = Array.from(
+      new Set((r.allowedSkuIds || []).filter((sid) => activeSkuSet.has(sid)))
+    );
+    const matchValue = matchValues.join(' + ');
+    const label = r.label?.trim() || matchValue;
+
+    return {
+      id,
+      ruleType: r.ruleType,
+      label,
+      matchValue,
+      matchValues,
+      allowedSkuIds,
+      requiredQty,
+    };
+  });
+}
+
 export async function createPack(input: {
   packCode?: string;
   name?: string;
   description?: string;
   salePriceCLP?: number;
-  rules?: Array<{ ruleType: 'sku' | 'brand' | 'category'; skuId?: string; matchValue?: string; requiredQty: number }>;
+  active?: boolean;
+  rules?: PackRuleInput[];
 }): Promise<PackView> {
   await ensureDatabaseSeeded();
   if (!input.packCode?.trim() || !input.name?.trim() || !input.rules || input.rules.length === 0) {
@@ -1163,32 +1340,7 @@ export async function createPack(input: {
 
       const activeSkus = await tx.select().from(skus).where(eq(skus.active, true));
       const packId = `pack-${crypto.randomUUID().slice(0, 8)}`;
-
-      const parsedRules: PackRuleRecord[] = input.rules!.map((r) => {
-        if (!Number.isInteger(r.requiredQty) || r.requiredQty <= 0) {
-          throw new DomainError('Cada regla debe tener una cantidad requerida entera mayor a 0.', 400);
-        }
-        if (r.ruleType === 'sku') {
-          const sku = activeSkus.find((s) => s.id === r.skuId);
-          if (!sku) throw new DomainError('Uno de los SKUs específicos seleccionados no existe.', 400);
-          return {
-            id: `rule-${crypto.randomUUID().slice(0, 8)}`,
-            ruleType: 'sku',
-            skuId: sku.id,
-            matchValue: `${sku.brand} ${sku.name} · ${sku.flavor} ${sku.weightGrams}g`,
-            requiredQty: r.requiredQty,
-          };
-        }
-        if (!r.matchValue?.trim()) {
-          throw new DomainError('Debe indicar la marca o categoría para la regla elegible.', 400);
-        }
-        return {
-          id: `rule-${crypto.randomUUID().slice(0, 8)}`,
-          ruleType: r.ruleType,
-          matchValue: r.matchValue.trim(),
-          requiredQty: r.requiredQty,
-        };
-      });
+      const parsedRules = normalizePackRuleInputs(input.rules!, activeSkus, false);
 
       const createdPack: PackRecord = {
         id: packId,
@@ -1196,7 +1348,7 @@ export async function createPack(input: {
         name: input.name!.trim(),
         description: input.description?.trim() || '',
         salePriceCLP: Math.max(500, Math.round(Number(input.salePriceCLP) || 10000)),
-        active: true,
+        active: typeof input.active === 'boolean' ? input.active : true,
         rules: parsedRules,
         createdAt: new Date().toISOString(),
       };
@@ -1217,7 +1369,10 @@ export async function createPack(input: {
           packId: createdPack.id,
           ruleType: r.ruleType,
           skuId: r.skuId ?? null,
+          label: r.label ?? '',
           matchValue: r.matchValue,
+          matchValues: r.matchValues ?? [],
+          allowedSkuIds: r.allowedSkuIds ?? [],
           requiredQty: r.requiredQty,
         }))
       );
@@ -1238,7 +1393,7 @@ export async function updatePack(
     description?: string;
     salePriceCLP?: number;
     active?: boolean;
-    rules?: Array<{ id?: string; ruleType: 'sku' | 'brand' | 'category'; skuId?: string; matchValue?: string; requiredQty: number }>;
+    rules?: PackRuleInput[];
   }
 ): Promise<PackView> {
   await ensureDatabaseSeeded();
@@ -1272,25 +1427,7 @@ export async function updatePack(
         if (input.rules.length === 0) {
           throw new DomainError('El pack debe mantener al menos una regla.', 400);
         }
-        finalRules = input.rules.map((r) => {
-          if (r.ruleType === 'sku') {
-            const sku = activeSkus.find((s) => s.id === r.skuId);
-            if (!sku) throw new DomainError('SKU específico inválido en regla.', 400);
-            return {
-              id: r.id || `rule-${crypto.randomUUID().slice(0, 8)}`,
-              ruleType: 'sku',
-              skuId: sku.id,
-              matchValue: `${sku.brand} ${sku.name} · ${sku.flavor} ${sku.weightGrams}g`,
-              requiredQty: Math.max(1, Math.round(Number(r.requiredQty) || 1)),
-            };
-          }
-          return {
-            id: r.id || `rule-${crypto.randomUUID().slice(0, 8)}`,
-            ruleType: r.ruleType,
-            matchValue: (r.matchValue || '').trim(),
-            requiredQty: Math.max(1, Math.round(Number(r.requiredQty) || 1)),
-          };
-        });
+        finalRules = normalizePackRuleInputs(input.rules, activeSkus, true);
 
         await tx.delete(packRules).where(eq(packRules.packId, id));
         await tx.insert(packRules).values(
@@ -1299,19 +1436,16 @@ export async function updatePack(
             packId: id,
             ruleType: r.ruleType,
             skuId: r.skuId ?? null,
+            label: r.label ?? '',
             matchValue: r.matchValue,
+            matchValues: r.matchValues ?? [],
+            allowedSkuIds: r.allowedSkuIds ?? [],
             requiredQty: r.requiredQty,
           }))
         );
       } else {
         const existingRules = await tx.select().from(packRules).where(eq(packRules.packId, id));
-        finalRules = existingRules.map((r) => ({
-          id: r.id,
-          ruleType: r.ruleType as 'sku' | 'brand' | 'category',
-          skuId: r.skuId ?? undefined,
-          matchValue: r.matchValue,
-          requiredQty: r.requiredQty,
-        }));
+        finalRules = existingRules.map(mapPackRuleRow);
       }
 
       return toPackView(
@@ -1449,7 +1583,6 @@ export async function releaseExpiredReservations(): Promise<number> {
 
 export async function listOrders(): Promise<OrderRecord[]> {
   await ensureDatabaseSeeded();
-  await releaseExpiredReservations();
   try {
     const rows = await db.select().from(orders).orderBy(desc(orders.createdAt));
     return rows.map(mapOrderRow);
@@ -1481,13 +1614,7 @@ export async function createOrder(input: CreateOrderInput, actorEmail = ''): Pro
       const rulesByPack = new Map<string, PackRuleRecord[]>();
       for (const r of ruleRows) {
         const arr = rulesByPack.get(r.packId) || [];
-        arr.push({
-          id: r.id,
-          ruleType: r.ruleType as 'sku' | 'brand' | 'category',
-          skuId: r.skuId ?? undefined,
-          matchValue: r.matchValue,
-          requiredQty: r.requiredQty,
-        });
+        arr.push(mapPackRuleRow(r));
         rulesByPack.set(r.packId, arr);
       }
 
@@ -2139,32 +2266,28 @@ export async function resetDemoDataForProduction(
   }
 }
 
-export async function getDashboardMetrics(params: { range: string; from: string; to: string }) {
-  await ensureDatabaseSeeded();
-  await releaseExpiredReservations();
+function computeDashboardMetricsFromSnapshot(input: {
+  skuRows: SKURecord[];
+  orderRows: OrderRecord[];
+  feriaRows: FeriaSessionRecord[];
+  settings: SystemSettings;
+  params: { range: string; from: string; to: string };
+}) {
+  const { skuRows, orderRows, feriaRows, settings, params } = input;
+  const now = new Date();
+  let fromMs = now.getTime() - 30 * 86400 * 1000;
+  let toMs = now.getTime() + 86400 * 1000;
 
-  try {
-    const [skuRows, orderRows, feriaRows, settings] = await Promise.all([
-      db.select().from(skus).where(eq(skus.active, true)),
-      db.select().from(orders),
-      db.select().from(feriaSessions),
-      getSettings(),
-    ]);
-
-    const now = new Date();
-    let fromMs = now.getTime() - 30 * 86400 * 1000;
-    let toMs = now.getTime() + 86400 * 1000;
-
-    if (params.range === 'week') {
-      fromMs = now.getTime() - 7 * 86400 * 1000;
-    } else if (params.range === 'custom' && params.from && params.to) {
-      const f = new Date(`${params.from}T00:00:00`).getTime();
-      const t = new Date(`${params.to}T23:59:59`).getTime();
-      if (!Number.isNaN(f) && !Number.isNaN(t)) {
-        fromMs = f;
-        toMs = t;
-      }
+  if (params.range === 'week') {
+    fromMs = now.getTime() - 7 * 86400 * 1000;
+  } else if (params.range === 'custom' && params.from && params.to) {
+    const f = new Date(`${params.from}T00:00:00`).getTime();
+    const t = new Date(`${params.to}T23:59:59`).getTime();
+    if (!Number.isNaN(f) && !Number.isNaN(t)) {
+      fromMs = f;
+      toMs = t;
     }
+  }
 
     const activeSkus = skuRows.map(toSKUView);
     const skuMap = new Map(activeSkus.map((s) => [s.id, s]));
@@ -2338,6 +2461,68 @@ export async function getDashboardMetrics(params: { range: string; from: string;
         capitalAtRiskCLP: s.stockFisico * s.unitCostCLP,
       }));
 
+    const toDateKey = (dt: Date) => {
+      const y = dt.getFullYear();
+      const m = String(dt.getMonth() + 1).padStart(2, '0');
+      const d = String(dt.getDate()).padStart(2, '0');
+      return `${y}-${m}-${d}`;
+    };
+
+    const sales7dMap = new Map<
+      string,
+      { date: string; label: string; onlineCLP: number; feriaCLP: number; totalCLP: number; operationsCount: number }
+    >();
+    const baseToday = new Date();
+    baseToday.setHours(0, 0, 0, 0);
+    for (let offset = 6; offset >= 0; offset -= 1) {
+      const d = new Date(baseToday);
+      d.setDate(baseToday.getDate() - offset);
+      const key = toDateKey(d);
+      const shortDay = d
+        .toLocaleDateString('es-CL', { weekday: 'short', day: 'numeric' })
+        .replace('.', '');
+      sales7dMap.set(key, {
+        date: key,
+        label: offset === 0 ? 'Hoy' : shortDay.charAt(0).toUpperCase() + shortDay.slice(1),
+        onlineCLP: 0,
+        feriaCLP: 0,
+        totalCLP: 0,
+        operationsCount: 0,
+      });
+    }
+
+    for (const o of orderRows) {
+      if (o.status !== 'pagado' && o.status !== 'despachado') continue;
+      const dt = new Date(o.paidAt || o.createdAt);
+      if (Number.isNaN(dt.getTime())) continue;
+      const bucket = sales7dMap.get(toDateKey(dt));
+      if (!bucket) continue;
+      const productRevenue = Math.max(0, o.totalCLP - (o.shippingCostCLP || 0));
+      bucket.onlineCLP += productRevenue;
+      bucket.totalCLP += productRevenue;
+      bucket.operationsCount += 1;
+    }
+
+    for (const sess of feriaRows) {
+      if (sess.status !== 'cerrada') continue;
+      const rawDate = sess.sessionDate || sess.closedAt || sess.openedAt;
+      const key =
+        /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+          ? rawDate
+          : (() => {
+              const dt = new Date(rawDate);
+              return Number.isNaN(dt.getTime()) ? '' : toDateKey(dt);
+            })();
+      const bucket = sales7dMap.get(key);
+      if (!bucket) continue;
+      const rev = Math.max(0, sess.estimatedRevenueCLP || 0);
+      bucket.feriaCLP += rev;
+      bucket.totalCLP += rev;
+      bucket.operationsCount += 1;
+    }
+
+    const salesHistory7d = Array.from(sales7dMap.values());
+
     return {
       capitalCostCLP,
       potentialRetailCLP,
@@ -2359,13 +2544,142 @@ export async function getDashboardMetrics(params: { range: string; from: string;
         marginPct: feriaRevenueCLP > 0 ? ((feriaRevenueCLP - feriaCOGSCLP) * 100) / feriaRevenueCLP : 0,
         count: feriaSessionCount,
       },
+      salesHistory7d,
       topSelling: salesRanking.slice(0, 6),
       lowRotationSKUs,
       criticalStockAlerts,
       expiringAlerts,
     };
+}
+
+export async function getDashboardMetrics(params: { range: string; from: string; to: string }) {
+  await ensureDatabaseSeeded();
+  try {
+    const [skuRows, orderRows, feriaRows, settings] = await Promise.all([
+      db.select().from(skus).where(eq(skus.active, true)),
+      db.select().from(orders),
+      db.select().from(feriaSessions),
+      getSettings(),
+    ]);
+    return computeDashboardMetricsFromSnapshot({
+      skuRows,
+      orderRows: orderRows.map(mapOrderRow),
+      feriaRows: feriaRows.map((s) => ({
+        id: s.id,
+        location: s.location,
+        sessionDate: s.sessionDate,
+        status: s.status as 'abierta' | 'cerrada',
+        openedBy: s.openedBy,
+        closedBy: s.closedBy ?? undefined,
+        estimatedRevenueCLP: s.estimatedRevenueCLP,
+        notes: s.notes,
+        openedAt: s.openedAt,
+        closedAt: s.closedAt ?? undefined,
+        items: s.items,
+      })),
+      settings,
+      params,
+    });
   } catch (error) {
     console.error('Database query failed (getDashboardMetrics):', error);
     throw new Error('No se pudieron calcular las métricas.', { cause: error });
+  }
+}
+
+export async function getBootstrapData() {
+  await ensureDatabaseSeeded();
+  try {
+    const [skuRows, packRows, ruleRows, orderRows, feriaRows, movementRows, settingsRows] =
+      await Promise.all([
+        db
+          .select()
+          .from(skus)
+          .where(eq(skus.active, true))
+          .orderBy(asc(skus.brand), asc(skus.name), asc(skus.flavor)),
+        db.select().from(packs).where(eq(packs.active, true)).orderBy(desc(packs.createdAt)),
+        db.select().from(packRules),
+        db.select().from(orders).orderBy(desc(orders.createdAt)),
+        db.select().from(feriaSessions).orderBy(desc(feriaSessions.openedAt)),
+        db.select().from(stockMovements).orderBy(desc(stockMovements.createdAt)).limit(150),
+        db.select().from(systemSettings).where(eq(systemSettings.id, 1)),
+      ]);
+
+    const settingsRow = settingsRows[0];
+    const settings: SystemSettings = settingsRow
+      ? {
+          reserveExpirationMinutes: settingsRow.reserveExpirationMinutes,
+          globalMinStockThreshold: settingsRow.globalMinStockThreshold,
+          expirationAlertDays: settingsRow.expirationAlertDays,
+          targetMarginPct: settingsRow.targetMarginPct,
+          defaultShippingCostCLP: settingsRow.defaultShippingCostCLP,
+          sessionDurationHours: settingsRow.sessionDurationHours,
+        }
+      : defaultSystemSettings();
+
+    const rulesByPack = new Map<string, PackRuleRecord[]>();
+    for (const r of ruleRows) {
+      const arr = rulesByPack.get(r.packId) || [];
+      arr.push(mapPackRuleRow(r));
+      rulesByPack.set(r.packId, arr);
+    }
+
+    const packRecords: PackRecord[] = packRows.map((p) => ({
+      id: p.id,
+      packCode: p.packCode,
+      name: p.name,
+      description: p.description,
+      salePriceCLP: p.salePriceCLP,
+      active: p.active,
+      createdAt: p.createdAt,
+      rules: rulesByPack.get(p.id) || [],
+    }));
+
+    const mappedOrders = orderRows.map(mapOrderRow);
+    const mappedFeria: FeriaSessionRecord[] = feriaRows.map((s) => ({
+      id: s.id,
+      location: s.location,
+      sessionDate: s.sessionDate,
+      status: s.status as 'abierta' | 'cerrada',
+      openedBy: s.openedBy,
+      closedBy: s.closedBy ?? undefined,
+      estimatedRevenueCLP: s.estimatedRevenueCLP,
+      notes: s.notes,
+      openedAt: s.openedAt,
+      closedAt: s.closedAt ?? undefined,
+      items: s.items,
+    }));
+
+    const dashboardMetrics = computeDashboardMetricsFromSnapshot({
+      skuRows,
+      orderRows: mappedOrders,
+      feriaRows: mappedFeria,
+      settings,
+      params: { range: 'month', from: '', to: '' },
+    });
+
+    return {
+      skus: skuRows.map(toSKUView),
+      packs: packRecords.map((p) => toPackView(p, skuRows)),
+      orders: mappedOrders,
+      feriaSessions: mappedFeria,
+      movements: movementRows.map((m) => ({
+        id: m.id,
+        skuId: m.skuId,
+        skuName: m.skuName,
+        movementType: m.movementType as StockMovementRecord['movementType'],
+        deltaFisico: m.deltaFisico,
+        deltaOnline: m.deltaOnline,
+        deltaFeria: m.deltaFeria,
+        referenceId: m.referenceId ?? undefined,
+        actorEmail: m.actorEmail,
+        note: m.note,
+        createdAt: m.createdAt,
+      })),
+      settings,
+      dashboardMetrics,
+    };
+  } catch (error) {
+    console.error('Database query failed (getBootstrapData):', error);
+    throw new Error('No se pudieron cargar los datos de la bodega.', { cause: error });
   }
 }

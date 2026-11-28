@@ -1,25 +1,104 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { AlertTriangle, ArrowRight, Calendar, Clock, ShoppingBag, Store, TrendingUp } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  BarChart3,
+  Calendar,
+  Clock,
+  ShoppingBag,
+  Store,
+  TrendingUp,
+} from 'lucide-react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import { apiRequest } from '../lib/api';
 import { formatCLP, formatShortDate } from '../lib/format';
-import type { DashboardMetrics, SystemSettings } from '../types';
+import type {
+  DailySalesPoint,
+  DashboardMetrics,
+  FeriaSession,
+  Order,
+  SystemSettings,
+} from '../types';
 
 interface DashboardViewProps {
   settings: SystemSettings;
+  initialMetrics?: DashboardMetrics | null;
+  orders?: Order[];
+  feriaSessions?: FeriaSession[];
   onNavigate: (tab: 'inventory' | 'orders' | 'packs' | 'feria') => void;
 }
 
 type DateRangePreset = 'week' | 'month' | 'custom';
 
-export const DashboardView: React.FC<DashboardViewProps> = ({ settings, onNavigate }) => {
+function toLocalDateKey(dt: Date): string {
+  const y = dt.getFullYear();
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function formatAxisCLP(value: number): string {
+  if (value === 0) return '$0';
+  if (value >= 1_000_000) return `$${(value / 1_000_000).toFixed(1)}M`;
+  if (value >= 1_000) return `$${Math.round(value / 1_000)}k`;
+  return `$${value}`;
+}
+
+function SalesTooltip({
+  active,
+  payload,
+}: {
+  active?: boolean;
+  payload?: Array<{ payload: DailySalesPoint }>;
+}) {
+  if (!active || !payload || payload.length === 0) return null;
+  const point = payload[0].payload;
+  return (
+    <div className="rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-xs shadow-sm">
+      <div className="font-semibold text-slate-900">
+        {point.label} · <span className="font-mono text-slate-500">{point.date}</span>
+      </div>
+      <div className="mt-1 font-mono text-sm font-bold text-emerald-700 tabular-nums">
+        {formatCLP(point.totalCLP)}
+      </div>
+      <div className="mt-1 space-y-0.5 text-[11px] text-slate-500 tabular-nums">
+        <div>Online: {formatCLP(point.onlineCLP)}</div>
+        <div>Feria: {formatCLP(point.feriaCLP)}</div>
+      </div>
+    </div>
+  );
+}
+
+export const DashboardView: React.FC<DashboardViewProps> = ({
+  settings,
+  initialMetrics,
+  orders,
+  feriaSessions,
+  onNavigate,
+}) => {
   const [range, setRange] = useState<DateRangePreset>('month');
   const [customFrom, setCustomFrom] = useState(() =>
     new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 10)
   );
   const [customTo, setCustomTo] = useState(() => new Date().toISOString().slice(0, 10));
-  const [metrics, setMetrics] = useState<DashboardMetrics | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [metrics, setMetrics] = useState<DashboardMetrics | null>(initialMetrics ?? null);
+  const [loading, setLoading] = useState(!initialMetrics);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (range === 'month' && initialMetrics) {
+      setMetrics(initialMetrics);
+      setLoading(false);
+    }
+  }, [initialMetrics, range]);
 
   const loadMetrics = useCallback(async () => {
     setLoading(true);
@@ -39,8 +118,74 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ settings, onNaviga
   }, [range, customFrom, customTo]);
 
   useEffect(() => {
+    if (range === 'month' && initialMetrics) {
+      return;
+    }
     void loadMetrics();
-  }, [loadMetrics]);
+  }, [loadMetrics, range, initialMetrics]);
+
+  const salesHistory7d = useMemo<DailySalesPoint[]>(() => {
+    if (!orders && !feriaSessions && metrics?.salesHistory7d) {
+      return metrics.salesHistory7d;
+    }
+
+    const buckets = new Map<string, DailySalesPoint>();
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+
+    for (let offset = 6; offset >= 0; offset -= 1) {
+      const dt = new Date(today);
+      dt.setDate(today.getDate() - offset);
+      const key = toLocalDateKey(dt);
+      const shortDay = dt
+        .toLocaleDateString('es-CL', { weekday: 'short', day: 'numeric' })
+        .replace('.', '');
+      buckets.set(key, {
+        date: key,
+        label: offset === 0 ? 'Hoy' : shortDay.charAt(0).toUpperCase() + shortDay.slice(1),
+        onlineCLP: 0,
+        feriaCLP: 0,
+        totalCLP: 0,
+        operationsCount: 0,
+      });
+    }
+
+    for (const order of orders ?? []) {
+      if (order.status !== 'pagado' && order.status !== 'despachado') continue;
+      const dt = new Date(order.paidAt || order.createdAt);
+      if (Number.isNaN(dt.getTime())) continue;
+      const bucket = buckets.get(toLocalDateKey(dt));
+      if (!bucket) continue;
+      const revenue = Math.max(0, order.totalCLP - (order.shippingCostCLP || 0));
+      bucket.onlineCLP += revenue;
+      bucket.totalCLP += revenue;
+      bucket.operationsCount += 1;
+    }
+
+    for (const sess of feriaSessions ?? []) {
+      if (sess.status !== 'cerrada') continue;
+      const rawDate = sess.sessionDate || sess.closedAt || sess.openedAt;
+      const key = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+        ? rawDate
+        : (() => {
+            const dt = new Date(rawDate);
+            return Number.isNaN(dt.getTime()) ? '' : toLocalDateKey(dt);
+          })();
+      const bucket = buckets.get(key);
+      if (!bucket) continue;
+      const revenue = Math.max(0, sess.estimatedRevenueCLP || 0);
+      bucket.feriaCLP += revenue;
+      bucket.totalCLP += revenue;
+      bucket.operationsCount += 1;
+    }
+
+    return Array.from(buckets.values());
+  }, [orders, feriaSessions, metrics?.salesHistory7d]);
+
+  const total7dSalesCLP = useMemo(
+    () => salesHistory7d.reduce((acc, day) => acc + day.totalCLP, 0),
+    [salesHistory7d]
+  );
 
   if (loading && !metrics) {
     return (
@@ -237,6 +382,66 @@ export const DashboardView: React.FC<DashboardViewProps> = ({ settings, onNaviga
             </div>
           </div>
         </div>
+      </section>
+
+      {/* Histórico de ventas (últimos 7 días) */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2">
+            <BarChart3 className="h-4 w-4 text-emerald-600" />
+            <div>
+              <h3 className="text-sm font-semibold text-slate-900">Histórico de ventas</h3>
+              <p className="text-xs text-slate-500">
+                Ventas totales de los últimos 7 días (Online pagado + Feria Colina cerrada).
+              </p>
+            </div>
+          </div>
+
+          <div className="text-left sm:text-right">
+            <div className="text-[11px] font-medium text-slate-500">Total últimos 7 días</div>
+            <div className="font-mono text-lg font-bold text-slate-900 tabular-nums">
+              {formatCLP(total7dSalesCLP)}
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-4 h-60 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={salesHistory7d} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
+              <CartesianGrid stroke="#f1f5f9" strokeDasharray="3 3" vertical={false} />
+              <XAxis
+                dataKey="label"
+                axisLine={false}
+                tickLine={false}
+                tick={{ fill: '#64748b', fontSize: 11 }}
+              />
+              <YAxis
+                axisLine={false}
+                tickLine={false}
+                width={52}
+                tickFormatter={formatAxisCLP}
+                tick={{ fill: '#64748b', fontSize: 11 }}
+              />
+              <Tooltip
+                cursor={{ fill: '#f8fafc' }}
+                content={<SalesTooltip />}
+              />
+              <Bar
+                dataKey="totalCLP"
+                name="Ventas totales"
+                fill="#059669"
+                radius={[6, 6, 0, 0]}
+                maxBarSize={44}
+              />
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+
+        {total7dSalesCLP === 0 && (
+          <p className="mt-2 text-center text-xs text-slate-400">
+            Sin ventas pagadas ni jornadas cerradas en los últimos 7 días.
+          </p>
+        )}
       </section>
 
       {/* Alertas Accionables: Stock Crítico y Vencimientos */}

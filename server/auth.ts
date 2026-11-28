@@ -7,6 +7,22 @@ export interface AuthenticatedRequest extends Request {
   user?: AppUser;
 }
 
+const AUTH_CACHE_TTL_MS = 60_000;
+const authUserCache = new Map<string, { user: AppUser; expiresAtMs: number }>();
+
+export function invalidateAuthCache(email?: string): void {
+  if (!email) {
+    authUserCache.clear();
+    return;
+  }
+  const clean = email.trim().toLowerCase();
+  for (const [uid, entry] of authUserCache.entries()) {
+    if (entry.user.email.toLowerCase() === clean) {
+      authUserCache.delete(uid);
+    }
+  }
+}
+
 export async function requireAuth(
   req: AuthenticatedRequest,
   res: Response,
@@ -32,11 +48,22 @@ export async function requireAuth(
       return;
     }
 
+    const cached = authUserCache.get(decodedToken.uid);
+    if (cached && cached.expiresAtMs > Date.now() && cached.user.email === email.trim().toLowerCase()) {
+      req.user = cached.user;
+      next();
+      return;
+    }
+
     const appUser = await getOrCreateAuthorizedUser(
       decodedToken.uid,
       email,
       typeof decodedToken.name === 'string' ? decodedToken.name : undefined
     );
+    authUserCache.set(decodedToken.uid, {
+      user: appUser,
+      expiresAtMs: Date.now() + AUTH_CACHE_TTL_MS,
+    });
     req.user = appUser;
     next();
   } catch (error) {

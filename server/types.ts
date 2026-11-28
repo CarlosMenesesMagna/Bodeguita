@@ -33,11 +33,16 @@ export interface SKUView extends SKURecord {
   stockDisponible: number;
 }
 
+export type PackRuleType = 'sku' | 'brand' | 'category' | 'custom';
+
 export interface PackRuleRecord {
   id: string;
-  ruleType: 'sku' | 'brand' | 'category';
+  ruleType: PackRuleType;
   skuId?: string;
+  label?: string;
   matchValue: string;
+  matchValues?: string[];
+  allowedSkuIds?: string[];
   requiredQty: number;
 }
 
@@ -64,6 +69,8 @@ export interface PackView extends PackRecord {
         name: string;
         flavor: string;
         weightGrams: number;
+        category: string;
+        unitCostCLP: number;
         expiresAt: string;
         stockDisponible: number;
       }>;

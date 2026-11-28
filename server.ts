@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { createServer as createViteServer } from 'vite';
 import {
+  invalidateAuthCache,
   requireAdmin,
   requireAuth,
   requireBotOrAuth,
@@ -22,6 +23,7 @@ import {
   deletePack,
   dispatchOrder,
   DomainError,
+  getBootstrapData,
   getDashboardMetrics,
   getSettings,
   listActiveSKUs,
@@ -36,6 +38,7 @@ import {
   updatePack,
   updateSettings,
   updateSKU,
+  type PackRuleInput,
 } from './server/repository.ts';
 import type { OrderChannel, PackRecord, SKURecord, SystemSettings } from './server/types.ts';
 import {
@@ -43,6 +46,14 @@ import {
   removeAuthorizedMember,
   upsertAuthorizedMember,
 } from './src/db/users.ts';
+import {
+  checkErrorLogRateLimit,
+  clearCriticalErrorLogs,
+  listCriticalErrorLogs,
+  recordCriticalError,
+  type CreateCriticalErrorInput,
+} from './server/errorLogger.ts';
+import { adminAuth } from './src/lib/firebase-admin.ts';
 
 dotenv.config();
 
@@ -96,6 +107,16 @@ async function startServer() {
     }
   });
 
+  app.get('/api/v1/bootstrap', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      await sweepExpiredIfDue();
+      const data = await getBootstrapData();
+      res.json({ user: req.user, ...data });
+    } catch (err) {
+      sendRouteError(res, err, 'Error cargando bodega');
+    }
+  });
+
   app.get('/api/v1/team', requireAuth, requireAdmin, async (_req, res) => {
     try {
       const members = await listAuthorizedTeam();
@@ -123,6 +144,7 @@ async function startServer() {
         role: role === 'admin' ? 'admin' : 'operador',
         active: typeof active === 'boolean' ? active : true,
       });
+      invalidateAuthCache(email);
       res.status(201).json({ member });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error guardando miembro';
@@ -132,7 +154,9 @@ async function startServer() {
 
   app.delete('/api/v1/team/:email', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
-      await removeAuthorizedMember(decodeURIComponent(req.params.email), req.user?.email || '');
+      const targetEmail = decodeURIComponent(req.params.email);
+      await removeAuthorizedMember(targetEmail, req.user?.email || '');
+      invalidateAuthCache(targetEmail);
       res.json({ deleted: true });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Error revocando acceso';
@@ -170,6 +194,67 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       sendRouteError(res, err, 'Error reiniciando bodega');
+    }
+  });
+
+  // --- Registro de Eventos Críticos (Auth, Red y Runtime) ---
+  app.post('/api/v1/error-logs', async (req, res) => {
+    try {
+      if (req.headers['x-requested-with'] !== 'MeliviluPWA') {
+        res.status(403).json({ error: 'Encabezado de origen requerido.' });
+        return;
+      }
+      if (!checkErrorLogRateLimit(req.ip || '')) {
+        res.status(429).json({ error: 'Demasiados eventos registrados. Espera un minuto.' });
+        return;
+      }
+
+      let verifiedEmail: string | null = null;
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const token = authHeader.slice(7).trim();
+        if (token) {
+          try {
+            const decoded = await adminAuth.verifyIdToken(token);
+            verifiedEmail = decoded.email || decoded.uid || null;
+          } catch {
+            // Token expired/invalid errors are themselves valid diagnostic events
+          }
+        }
+      }
+
+      const entry = await recordCriticalError(
+        (req.body || {}) as CreateCriticalErrorInput,
+        {
+          headerUserAgent:
+            typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
+          verifiedEmail,
+        }
+      );
+      res.status(201).json({ logged: true, id: entry.id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error registrando evento crítico';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.get('/api/v1/error-logs', requireAuth, requireAdmin, async (req, res) => {
+    try {
+      const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+      const limit = Number(req.query.limit) || 100;
+      const logs = await listCriticalErrorLogs({ category, limit });
+      res.json({ logs });
+    } catch (err) {
+      sendRouteError(res, err, 'Error consultando registro de eventos críticos');
+    }
+  });
+
+  app.delete('/api/v1/error-logs', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      await clearCriticalErrorLogs();
+      res.json({ cleared: true });
+    } catch (err) {
+      sendRouteError(res, err, 'Error limpiando registro de eventos críticos');
     }
   });
 
@@ -265,7 +350,8 @@ async function startServer() {
           name?: string;
           description?: string;
           salePriceCLP?: number;
-          rules?: Array<{ ruleType: 'sku' | 'brand' | 'category'; skuId?: string; matchValue?: string; requiredQty: number }>;
+          active?: boolean;
+          rules?: PackRuleInput[];
         }
       );
       res.status(201).json({ pack });
@@ -283,7 +369,7 @@ async function startServer() {
           description?: string;
           salePriceCLP?: number;
           active?: boolean;
-          rules?: Array<{ id?: string; ruleType: 'sku' | 'brand' | 'category'; skuId?: string; matchValue?: string; requiredQty: number }>;
+          rules?: PackRuleInput[];
         }
       );
       res.json({ pack });
@@ -455,7 +541,11 @@ async function startServer() {
             id: r.id,
             ruleType: r.ruleType,
             skuId: r.skuId,
+            label: r.label,
             matchValue: r.matchValue,
+            matchValues: r.matchValues,
+            allowedSkuIds: r.allowedSkuIds,
+            eligibleSkuIds: r.matchingSkus.map((m) => m.skuId),
             requiredQty: r.requiredQty,
           })),
         }));

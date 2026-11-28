@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { onIdTokenChanged, signOut } from 'firebase/auth';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { onIdTokenChanged, signOut, type User as FirebaseUser } from 'firebase/auth';
 import {
+  AlertTriangle,
   BarChart3,
   Boxes,
   Code2,
@@ -21,10 +22,12 @@ import { OrdersView } from './components/OrdersView';
 import { PacksView } from './components/PacksView';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { SettingsView } from './components/SettingsView';
-import { apiRequest, setAuthToken } from './lib/api';
+import { ApiError, apiRequest, setAuthToken } from './lib/api';
+import { installGlobalErrorListeners, reportCriticalError } from './lib/errorLogger';
 import { auth } from './lib/firebase';
 import type {
   AuthUser,
+  DashboardMetrics,
   FeriaSession,
   Order,
   Pack,
@@ -34,6 +37,17 @@ import type {
 } from './types';
 
 type TabKey = 'dashboard' | 'inventory' | 'orders' | 'packs' | 'feria' | 'settings' | 'architecture';
+
+interface BootstrapResponse {
+  user: AuthUser;
+  skus: SKU[];
+  packs: Pack[];
+  orders: Order[];
+  feriaSessions: FeriaSession[];
+  movements: StockMovement[];
+  settings: SystemSettings;
+  dashboardMetrics: DashboardMetrics;
+}
 
 const DEFAULT_SETTINGS: SystemSettings = {
   reserveExpirationMinutes: 30,
@@ -65,6 +79,13 @@ export default function App() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
 
+  const [bootProgress, setBootProgress] = useState(20);
+  const [bootStage, setBootStage] = useState('Verificando sesión de Google...');
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [bootElapsedSec, setBootElapsedSec] = useState(0);
+  const hasBootstrappedUidRef = useRef<string | null>(null);
+  const bootstrappingUidRef = useRef<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<TabKey>('dashboard');
   const [skus, setSkus] = useState<SKU[]>([]);
   const [packs, setPacks] = useState<Pack[]>([]);
@@ -72,82 +93,278 @@ export default function App() {
   const [feriaSessions, setFeriaSessions] = useState<FeriaSession[]>([]);
   const [movements, setMovements] = useState<StockMovement[]>([]);
   const [settings, setSettings] = useState<SystemSettings>(DEFAULT_SETTINGS);
+  const [dashboardMetrics, setDashboardMetrics] = useState<DashboardMetrics | null>(null);
   const [loadingData, setLoadingData] = useState(false);
   const [dataError, setDataError] = useState<string | null>(null);
+
+  const applyBootstrapData = useCallback((res: BootstrapResponse) => {
+    setSkus(res.skus);
+    setPacks(res.packs);
+    setOrders(res.orders);
+    setFeriaSessions(res.feriaSessions);
+    setMovements(res.movements);
+    if (res.settings) {
+      setSettings(res.settings);
+    }
+    if (res.dashboardMetrics) {
+      setDashboardMetrics(res.dashboardMetrics);
+    }
+  }, []);
 
   const loadAllData = useCallback(async () => {
     setLoadingData(true);
     setDataError(null);
     try {
-      const [skusRes, packsRes, ordersRes, feriaRes, movementsRes, settingsRes] = await Promise.all([
-        apiRequest<{ skus: SKU[] }>('/api/skus'),
-        apiRequest<{ packs: Pack[] }>('/api/packs'),
-        apiRequest<{ orders: Order[] }>('/api/orders'),
-        apiRequest<{ sessions: FeriaSession[] }>('/api/feria/sessions'),
-        apiRequest<{ movements: StockMovement[] }>('/api/v1/movements?limit=150'),
-        apiRequest<{ settings: SystemSettings }>('/api/v1/settings'),
-      ]);
-      setSkus(skusRes.skus);
-      setPacks(packsRes.packs);
-      setOrders(ordersRes.orders);
-      setFeriaSessions(feriaRes.sessions);
-      setMovements(movementsRes.movements);
-      if (settingsRes.settings) {
-        setSettings(settingsRes.settings);
+      const res = await apiRequest<BootstrapResponse>('/api/v1/bootstrap');
+      applyBootstrapData(res);
+      if (res.user?.uid) {
+        hasBootstrappedUidRef.current = res.user.uid;
       }
     } catch (err) {
       setDataError(err instanceof Error ? err.message : 'No se pudieron sincronizar los datos.');
     } finally {
       setLoadingData(false);
     }
+  }, [applyBootstrapData]);
+
+  const runBootstrapForFirebaseUser = useCallback(
+    async (fbUser: FirebaseUser) => {
+      bootstrappingUidRef.current = fbUser.uid;
+      setBootError(null);
+      setBootElapsedSec(0);
+      setBootProgress(45);
+      setBootStage('Validando credenciales...');
+
+      try {
+        const token = await fbUser.getIdToken();
+        setAuthToken(token);
+        setBootProgress(72);
+        setBootStage('Cargando inventario, pedidos y métricas...');
+
+        const res = await apiRequest<BootstrapResponse>('/api/v1/bootstrap');
+        applyBootstrapData(res);
+        hasBootstrappedUidRef.current = res.user.uid;
+
+        setBootProgress(100);
+        setBootStage('Listo');
+        setAuthError(null);
+        setBootError(null);
+        setUser(res.user);
+        setAuthChecked(true);
+      } catch (err) {
+        const isAuthRejection =
+          err instanceof ApiError && (err.status === 401 || err.status === 403);
+        const msg = err instanceof Error ? err.message : 'No se pudo conectar con la bodega.';
+
+        if (isAuthRejection) {
+          void reportCriticalError({
+            category: 'auth',
+            source: 'AppBootstrap',
+            message: msg,
+            error: err,
+            errorCode: `BOOTSTRAP_HTTP_${err instanceof ApiError ? err.status : 401}`,
+            endpoint: 'GET /api/v1/bootstrap',
+            httpStatus: err instanceof ApiError ? err.status : undefined,
+            affectedUser: fbUser.email || fbUser.uid,
+          });
+          setAuthError(msg);
+          await signOut(auth).catch(() => undefined);
+          window.google?.accounts?.id?.disableAutoSelect?.();
+          setAuthToken(null);
+          hasBootstrappedUidRef.current = null;
+          setUser(null);
+          setAuthChecked(true);
+        } else {
+          void reportCriticalError({
+            category: 'network',
+            source: 'AppBootstrap',
+            message: msg,
+            error: err,
+            errorCode: 'BOOTSTRAP_FAILED',
+            endpoint: 'GET /api/v1/bootstrap',
+            httpStatus: err instanceof ApiError ? err.status : undefined,
+            affectedUser: fbUser.email || fbUser.uid,
+          });
+          setBootError(msg);
+          setBootStage('No pudimos completar la carga');
+        }
+      } finally {
+        if (bootstrappingUidRef.current === fbUser.uid) {
+          bootstrappingUidRef.current = null;
+        }
+      }
+    },
+    [applyBootstrapData]
+  );
+
+  useEffect(() => {
+    installGlobalErrorListeners();
   }, []);
+
+  // Elapsed timer while booting so the user knows if the connection is slow vs stalled
+  useEffect(() => {
+    if (authChecked || bootError) return;
+    const interval = window.setInterval(() => {
+      setBootElapsedSec((prev) => prev + 1);
+      setBootProgress((prev) => (prev < 92 ? Math.min(92, prev + 3) : prev));
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [authChecked, bootError]);
 
   useEffect(() => {
     const unsubscribe = onIdTokenChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setAuthToken(null);
+        hasBootstrappedUidRef.current = null;
         setUser(null);
+        setBootError(null);
+        setBootProgress(100);
         setAuthChecked(true);
         return;
       }
 
-      try {
-        const token = await fbUser.getIdToken();
-        setAuthToken(token);
-        const me = await apiRequest<{ user: AuthUser }>('/api/auth/me');
-        setAuthError(null);
-        setUser(me.user);
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'No se pudo validar tu acceso.';
-        setAuthError(msg);
-        await signOut(auth).catch(() => undefined);
-        setAuthToken(null);
-        setUser(null);
-      } finally {
+      if (hasBootstrappedUidRef.current === fbUser.uid) {
+        // Silent token refresh in background without resetting the UI
+        const refreshed = await fbUser.getIdToken().catch(() => null);
+        if (refreshed) {
+          setAuthToken(refreshed);
+        }
         setAuthChecked(true);
+        return;
       }
+
+      await runBootstrapForFirebaseUser(fbUser);
     });
 
     return () => unsubscribe();
-  }, []);
+  }, [runBootstrapForFirebaseUser]);
 
   useEffect(() => {
-    if (user) {
+    if (
+      user &&
+      hasBootstrappedUidRef.current !== user.uid &&
+      bootstrappingUidRef.current !== user.uid
+    ) {
       void loadAllData();
     }
   }, [user, loadAllData]);
 
+  const handleRetryBoot = async () => {
+    const current = auth.currentUser;
+    if (!current) {
+      setBootError(null);
+      setAuthChecked(true);
+      return;
+    }
+    await runBootstrapForFirebaseUser(current);
+  };
+
   const handleLogout = async () => {
     await signOut(auth).catch(() => undefined);
+    window.google?.accounts?.id?.disableAutoSelect?.();
     setAuthToken(null);
+    hasBootstrappedUidRef.current = null;
+    bootstrappingUidRef.current = null;
     setAuthError(null);
+    setBootError(null);
+    setDataError(null);
+    setSkus([]);
+    setPacks([]);
+    setOrders([]);
+    setFeriaSessions([]);
+    setMovements([]);
+    setDashboardMetrics(null);
+    setActiveTab('dashboard');
     setUser(null);
+    setAuthChecked(true);
   };
 
   if (!authChecked) {
+    const isSlow = !bootError && bootElapsedSec >= 5;
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500">
-        Cargando La Bodeguita de la Melivilu...
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 px-4">
+        <div className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xs">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700">
+                La Bodeguita de la Melivilu
+              </p>
+              <h1 className="mt-1 font-display text-lg font-bold text-slate-900">
+                {bootError ? 'Error al cargar la bodega' : 'Abriendo panel de inventario'}
+              </h1>
+            </div>
+            <span className="font-mono text-xs font-semibold text-slate-500 tabular-nums">
+              {bootError ? 'Fallo' : `${bootProgress}%`}
+            </span>
+          </div>
+
+          <div
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={bootError ? 100 : bootProgress}
+            className="mt-4 h-2.5 w-full overflow-hidden rounded-full bg-slate-100"
+          >
+            <div
+              className={`h-full rounded-full transition-all duration-300 ${
+                bootError
+                  ? 'bg-red-600'
+                  : isSlow
+                    ? 'bg-amber-500'
+                    : 'bg-emerald-600'
+              }`}
+              style={{ width: `${bootError ? 100 : bootProgress}%` }}
+            />
+          </div>
+
+          <div className="mt-3 flex items-center justify-between text-xs text-slate-600">
+            <span className="truncate pr-2">{bootStage}</span>
+            {!bootError && (
+              <span className="font-mono text-[11px] text-slate-400 tabular-nums shrink-0">
+                {bootElapsedSec}s
+              </span>
+            )}
+          </div>
+
+          {isSlow && (
+            <div className="mt-4 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+              <span>
+                La conexión está tardando más de lo habitual ({bootElapsedSec}s). Puedes seguir
+                esperando o reintentar.
+              </span>
+            </div>
+          )}
+
+          {bootError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-700"
+            >
+              {bootError}
+            </div>
+          )}
+
+          {(bootError || isSlow) && (
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleRetryBoot()}
+                className="inline-flex min-h-[44px] flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>Reintentar ahora</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleLogout()}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                Volver al inicio
+              </button>
+            </div>
+          )}
+        </div>
       </div>
     );
   }
@@ -283,7 +500,7 @@ export default function App() {
               aria-label="Actualizar datos"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loadingData ? 'animate-spin' : ''}`} />
-              <span className="hidden sm:inline">Actualizar</span>
+              <span className="hidden sm:inline">{loadingData ? 'Cargando...' : 'Actualizar'}</span>
             </button>
             <button
               type="button"
@@ -294,6 +511,16 @@ export default function App() {
               <LogOut className="h-4 w-4" />
             </button>
           </div>
+
+          {loadingData && (
+            <div
+              role="progressbar"
+              aria-label="Sincronizando datos"
+              className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden bg-emerald-100"
+            >
+              <div className="h-full w-1/2 animate-pulse rounded-full bg-emerald-600" />
+            </div>
+          )}
         </header>
 
         <main className="mx-auto max-w-7xl p-4 sm:p-6">
@@ -311,7 +538,13 @@ export default function App() {
           )}
 
           {activeTab === 'dashboard' && (
-            <DashboardView settings={settings} onNavigate={(t) => setActiveTab(t)} />
+            <DashboardView
+              settings={settings}
+              initialMetrics={dashboardMetrics}
+              orders={orders}
+              feriaSessions={feriaSessions}
+              onNavigate={(t) => setActiveTab(t)}
+            />
           )}
           {activeTab === 'inventory' && (
             <InventoryView

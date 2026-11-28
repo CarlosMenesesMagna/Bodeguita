@@ -27,6 +27,43 @@ export async function getOrCreateAuthorizedUser(
   const displayName = (fullName || cleanEmail.split('@')[0] || 'Usuario').trim();
 
   try {
+    // Fast read path: si el usuario y su whitelist ya están sincronizados, evita abrir transacción de escritura
+    const [existingUserFast, whitelistFast] = await Promise.all([
+      db.select().from(users).where(eq(users.uid, uid)).limit(1),
+      db.select().from(authorizedEmails).where(eq(authorizedEmails.email, cleanEmail)).limit(1),
+    ]);
+
+    const curUser = existingUserFast[0];
+    const curWhitelist = whitelistFast[0];
+
+    if (curUser) {
+      const isAllowedFast = curWhitelist ? curWhitelist.active : curUser.active;
+      if (!isAllowedFast) {
+        throw new ForbiddenAccessError(
+          `El correo ${cleanEmail} no está autorizado en La Bodeguita de la Melivilu. Pide a la administradora que agregue tu correo en Configuración → Equipo.`
+        );
+      }
+      const effectiveRole: 'admin' | 'operador' =
+        (curWhitelist?.role || curUser.role) === 'admin' ? 'admin' : 'operador';
+      const effectiveName = curWhitelist?.fullName?.trim() || displayName;
+
+      if (
+        curUser.email === cleanEmail &&
+        curUser.role === effectiveRole &&
+        curUser.fullName === effectiveName &&
+        curUser.active
+      ) {
+        return {
+          id: curUser.id,
+          uid: curUser.uid,
+          email: curUser.email,
+          fullName: curUser.fullName,
+          role: effectiveRole,
+          active: true,
+        };
+      }
+    }
+
     return await db.transaction(async (tx) => {
       const [{ totalUsers }] = await tx.select({ totalUsers: count() }).from(users);
 

@@ -11,6 +11,12 @@ import {
   toPackView,
   toSKUView,
 } from '../server/repository.ts';
+import {
+  buildCriticalErrorEntry,
+  listCriticalErrorLogs,
+  sanitizePageUrl,
+  scrubSensitiveText,
+} from '../server/errorLogger.ts';
 import type { PackRecord, SKURecord } from '../server/types.ts';
 
 function makeFixtureSKUs(): SKURecord[] {
@@ -239,7 +245,133 @@ function runUnitTests() {
     (err: unknown) => err instanceof DomainError && err.status === 409
   );
 
-  console.log('✓ Unit & Domain tests passed (6/6)');
+  // 7. Grupo combinado multi-marca ("Entre Mizo y Tika") con reparto flexible de sabores
+  const comboPack: PackRecord = {
+    id: 'pack-combo-mt',
+    packCode: 'PK-COMBO-15',
+    name: '15 unidades entre Mizo y Tika',
+    description: 'Grupo combinado multi-marca',
+    salePriceCLP: 24990,
+    active: true,
+    createdAt: new Date().toISOString(),
+    rules: [
+      {
+        id: 'rule-mt-15',
+        ruleType: 'brand',
+        label: '15 unidades entre Mizo y Tika',
+        matchValue: 'Mizo + Tika',
+        matchValues: ['Mizo', 'Tika'],
+        allowedSkuIds: [],
+        requiredQty: 15,
+      },
+    ],
+  };
+  const comboView = toPackView(comboPack, skus);
+  assert.equal(comboView.resolvedRules[0].matchingSkus.length, 3);
+  assert.equal(comboView.packsDisponibles, Math.floor((18 + 10 + 12) / 15));
+
+  const comboPlan = computeOrderReservationPlan({
+    allSkus: skus,
+    allPacks: [comboPack],
+    defaultReserveMinutes: 30,
+    nextSequenceNumber: 11,
+    input: {
+      channel: 'manual',
+      customerName: 'Cliente Combo',
+      customerPhone: '+56933333333',
+      shippingRegion: 'Metropolitana',
+      items: [
+        {
+          itemType: 'pack',
+          packId: comboPack.id,
+          quantity: 1,
+          autoFill: false,
+          selections: [
+            { ruleId: 'rule-mt-15', skuId: 'sku-mizo-nar', quantity: 10 },
+            { ruleId: 'rule-mt-15', skuId: 'sku-tika-sal', quantity: 5 },
+          ],
+        },
+      ],
+    },
+  });
+  assert.equal(comboPlan.skuDemand.get('sku-mizo-nar'), 10);
+  assert.equal(comboPlan.skuDemand.get('sku-tika-sal'), 5);
+
+  // 8. Subconjunto explícito de SKUs (allowedSkuIds) rechaza sabor no habilitado aunque sea de la misma marca
+  const restrictedPack: PackRecord = {
+    id: 'pack-subset',
+    packCode: 'PK-SUB-4',
+    name: 'Pack subconjunto específico',
+    description: 'Solo Frutilla y Tika Sal',
+    salePriceCLP: 8990,
+    active: true,
+    createdAt: new Date().toISOString(),
+    rules: [
+      {
+        id: 'rule-custom-4',
+        ruleType: 'custom',
+        label: 'Sabores habilitados',
+        matchValue: '2 SKUs habilitados',
+        allowedSkuIds: ['sku-mizo-frut', 'sku-tika-sal'],
+        requiredQty: 4,
+      },
+    ],
+  };
+  assert.equal(matchesPackRule(skus[0], restrictedPack.rules[0]), false); // sku-mizo-nar excluido
+  assert.equal(matchesPackRule(skus[1], restrictedPack.rules[0]), true);
+  assert.throws(
+    () =>
+      computeOrderReservationPlan({
+        allSkus: skus,
+        allPacks: [restrictedPack],
+        defaultReserveMinutes: 30,
+        nextSequenceNumber: 12,
+        input: {
+          channel: 'manual',
+          customerName: 'Sabor Excluido',
+          customerPhone: '+56944444444',
+          shippingRegion: 'Metropolitana',
+          items: [
+            {
+              itemType: 'pack',
+              packId: restrictedPack.id,
+              quantity: 1,
+              autoFill: false,
+              selections: [{ ruleId: 'rule-custom-4', skuId: 'sku-mizo-nar', quantity: 4 }],
+            },
+          ],
+        },
+      }),
+    (err: unknown) => err instanceof DomainError && err.status === 400
+  );
+
+  // 9. Error Logger: sanitización de tokens/URLs y detección de dispositivo iPhone
+  const scrubbed = scrubSensitiveText(
+    'Failed with Bearer secret-abc.token and jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig1234567890',
+    500
+  );
+  assert.equal(scrubbed.includes('secret-abc'), false);
+  assert.equal(scrubbed.includes('sig1234567890'), false);
+  assert.equal(
+    sanitizePageUrl('https://melivilu.app/login?token=secret#access_token=xyz'),
+    'https://melivilu.app/login'
+  );
+  const builtLog = buildCriticalErrorEntry(
+    {
+      category: 'auth',
+      source: 'AuthScreen',
+      message: 'Error Safari iPhone',
+      stackTrace: 'Error: test\n  at AuthScreen.tsx:10',
+      userAgent:
+        'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1',
+      affectedUser: 'bodeguita@gmail.com',
+    },
+    {}
+  );
+  assert.equal(builtLog.deviceType, 'iPhone · Safari');
+  assert.equal(builtLog.affectedUser, 'bodeguita@gmail.com');
+
+  console.log('✓ Unit & Domain tests passed (9/9)');
 }
 
 async function runHttpChecks() {
@@ -250,25 +382,43 @@ async function runHttpChecks() {
   assert.equal(health.status, 'ok');
   assert.equal(health.service, 'melivilu-inventory-api');
 
-  for (const protectedPath of ['/api/skus', '/api/v1/team', '/api/v1/movements', '/api/bot/catalog']) {
+  for (const protectedPath of [
+    '/api/v1/bootstrap',
+    '/api/skus',
+    '/api/v1/team',
+    '/api/v1/movements',
+    '/api/bot/catalog',
+    '/api/v1/error-logs',
+  ]) {
     const res = await fetch(`${baseUrl}${protectedPath}`);
     assert.equal(res.status, 401, `Expected 401 on unauthenticated ${protectedPath}, got ${res.status}`);
   }
-  console.log('✓ Live HTTP & Auth boundary tests passed (5/5)');
+
+  const missingHeaderLogRes = await fetch(`${baseUrl}/api/v1/error-logs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ category: 'auth', message: 'test' }),
+  });
+  assert.equal(missingHeaderLogRes.status, 403);
+
+  console.log('✓ Live HTTP & Auth boundary tests passed (8/8)');
 }
 
 async function runDbReadChecks() {
-  const [skus, packs, settings, metrics] = await Promise.all([
+  const [skus, packs, settings, metrics, errorLogs] = await Promise.all([
     listActiveSKUs(),
     listPackViews(true),
     getSettings(),
     getDashboardMetrics({ range: 'month', from: '', to: '' }),
+    listCriticalErrorLogs({ limit: 5 }),
   ]);
   assert.ok(Array.isArray(skus));
   assert.ok(Array.isArray(packs));
+  assert.ok(Array.isArray(errorLogs));
   assert.ok(typeof settings.reserveExpirationMinutes === 'number');
   assert.ok(typeof metrics.capitalCostCLP === 'number');
-  console.log(`✓ Cloud SQL read checks passed (${skus.length} SKUs, ${packs.length} packs)`);
+  assert.equal(metrics.salesHistory7d?.length, 7);
+  console.log(`✓ Cloud SQL read checks passed (${skus.length} SKUs, ${packs.length} packs, ${errorLogs.length} error logs sampled)`);
 }
 
 async function main() {

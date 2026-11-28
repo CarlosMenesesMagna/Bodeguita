@@ -5,8 +5,8 @@ import {
   CheckCircle2,
   ClipboardList,
   Copy,
-  Minus,
   PackageCheck,
+  Pencil,
   Plus,
   ShoppingCart,
   Trash2,
@@ -17,6 +17,7 @@ import {
 import { apiRequest } from '../lib/api';
 import { formatCLP, formatDateTime, formatShortDate } from '../lib/format';
 import type { Order, OrderChannel, OrderStatus, Pack, SKU, SystemSettings } from '../types';
+import { PackSlotBuilder } from './PackSlotBuilder';
 
 interface OrdersViewProps {
   orders: Order[];
@@ -84,10 +85,11 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   const [channel, setChannel] = useState<OrderChannel>('tiktok_live');
 
   const [cartItems, setCartItems] = useState<CartLineDraft[]>([]);
+  const [editingCartUid, setEditingCartUid] = useState<string | null>(null);
   const [selectedType, setSelectedType] = useState<'pack' | 'sku'>('pack');
   const [selectedId, setSelectedId] = useState<string>(packs[0]?.id || skus[0]?.id || '');
   const [quantity, setQuantity] = useState(1);
-  const [autoFill, setAutoFill] = useState(true);
+  const [autoFill, setAutoFill] = useState(false);
   const [slotCounts, setSlotCounts] = useState<Record<string, number>>({});
   const [createError, setCreateError] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -106,6 +108,21 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     () => Boolean(selectedPack?.resolvedRules.some((r) => r.ruleType !== 'sku')),
     [selectedPack]
   );
+
+  const cartUsedBySku = useMemo(() => {
+    const used = new Map<string, number>();
+    for (const line of cartItems) {
+      if (line.uid === editingCartUid) continue;
+      if (line.itemType === 'sku' && line.skuId) {
+        used.set(line.skuId, (used.get(line.skuId) || 0) + line.quantity);
+      } else if (line.itemType === 'pack' && line.selections) {
+        for (const sel of line.selections) {
+          used.set(sel.skuId, (used.get(sel.skuId) || 0) + sel.quantity);
+        }
+      }
+    }
+    return used;
+  }, [cartItems, editingCartUid]);
 
   const counts = useMemo(() => {
     return {
@@ -198,7 +215,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
       const sku = skus.find((s) => s.id === selectedId);
       if (!sku) return null;
       return {
-        uid: `draft-${Date.now()}-${Math.random()}`,
+        uid: editingCartUid || `draft-${Date.now()}-${Math.random()}`,
         itemType: 'sku',
         skuId: sku.id,
         label: `${sku.brand} ${sku.name} · ${sku.flavor} ${sku.weightGrams}g`,
@@ -210,7 +227,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     if (!selectedPack) return null;
     if (!hasFlexibleRules || autoFill) {
       return {
-        uid: `draft-${Date.now()}-${Math.random()}`,
+        uid: editingCartUid || `draft-${Date.now()}-${Math.random()}`,
         itemType: 'pack',
         packId: selectedPack.id,
         label: selectedPack.name,
@@ -229,6 +246,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
         selections.push({ ruleId: rule.id, skuId: rule.skuId, quantity: qty });
         summaryParts.push(`${qty}× ${rule.matchValue}`);
       } else {
+        const groupLabel = rule.label || rule.matchValue;
         let sum = 0;
         for (const sku of rule.matchingSkus) {
           const key = `${rule.id}:${sku.skuId}`;
@@ -236,12 +254,12 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           if (qty > 0) {
             sum += qty;
             selections.push({ ruleId: rule.id, skuId: sku.skuId, quantity: qty });
-            summaryParts.push(`${qty}× ${sku.flavor} ${sku.weightGrams}g`);
+            summaryParts.push(`${qty}× ${sku.brand} ${sku.flavor} ${sku.weightGrams}g`);
           }
         }
         if (sum !== rule.requiredQty * quantity) {
           setCreateError(
-            `La cuota "${rule.matchValue}" requiere exactamente ${rule.requiredQty * quantity} unidades (llevas ${sum}).`
+            `El grupo "${groupLabel}" requiere exactamente ${rule.requiredQty * quantity} unidades (llevas ${sum}).`
           );
           return null;
         }
@@ -249,7 +267,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     }
 
     return {
-      uid: `draft-${Date.now()}-${Math.random()}`,
+      uid: editingCartUid || `draft-${Date.now()}-${Math.random()}`,
       itemType: 'pack',
       packId: selectedPack.id,
       label: selectedPack.name,
@@ -265,9 +283,30 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     setCreateError(null);
     const draft = buildCurrentDraftItem();
     if (!draft) return;
-    setCartItems((prev) => [...prev, draft]);
+    if (editingCartUid) {
+      setCartItems((prev) => prev.map((c) => (c.uid === editingCartUid ? draft : c)));
+      setEditingCartUid(null);
+    } else {
+      setCartItems((prev) => [...prev, draft]);
+    }
     setQuantity(1);
     setSlotCounts({});
+  };
+
+  const handleEditCartLine = (line: CartLineDraft) => {
+    setCreateError(null);
+    setEditingCartUid(line.uid);
+    setSelectedType(line.itemType);
+    setSelectedId(line.itemType === 'pack' ? line.packId || '' : line.skuId || '');
+    setQuantity(line.quantity);
+    setAutoFill(Boolean(line.autoFill));
+    const nextCounts: Record<string, number> = {};
+    if (line.selections) {
+      for (const sel of line.selections) {
+        nextCounts[`${sel.ruleId}:${sel.skuId}`] = sel.quantity;
+      }
+    }
+    setSlotCounts(nextCounts);
   };
 
   const handleCreateOrder = async (e: React.FormEvent) => {
@@ -428,7 +467,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               setShippingCostCLP(settings.defaultShippingCostCLP);
               setDiscountCLP(0);
               setCartItems([]);
-              setAutoFill(true);
+              setEditingCartUid(null);
+              setAutoFill(false);
               setSlotCounts({});
               setCreateError(null);
               setShowCreateModal(true);
@@ -824,174 +864,42 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                   </div>
                 </div>
 
-                {/* Reglas del Pack seleccionado */}
+                {/* Reglas y Slots del Pack seleccionado */}
                 {selectedPack && (
-                  <div className="space-y-3 rounded-lg border border-slate-200 bg-white p-3.5">
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                      <span className="text-xs font-semibold text-slate-900">
-                        Composición y Sabores del Pack
-                      </span>
-                      {hasFlexibleRules && (
-                        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                          <button
-                            type="button"
-                            onClick={() => setAutoFill(true)}
-                            className={`min-h-[36px] rounded-md px-3 text-xs font-medium ${
-                              autoFill ? 'bg-white text-emerald-700 shadow-xs' : 'text-slate-600'
-                            }`}
-                          >
-                            Surtido Automático FEFO
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setAutoFill(false)}
-                            className={`min-h-[36px] rounded-md px-3 text-xs font-medium ${
-                              !autoFill ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                            }`}
-                          >
-                            Elegir Sabores
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {selectedPack.resolvedRules.some((r) => r.ruleType === 'sku') && (
-                      <div className="space-y-1 rounded-md bg-slate-50 p-2.5 text-xs">
-                        <div className="font-semibold text-slate-600">Componentes fijos incluidos:</div>
-                        {selectedPack.resolvedRules
-                          .filter((r) => r.ruleType === 'sku')
-                          .map((rule) => {
-                            const s = rule.matchingSkus[0];
-                            return (
-                              <div key={rule.id} className="flex items-center justify-between">
-                                <span className="text-slate-800">
-                                  <strong className="font-mono">{rule.requiredQty * quantity}×</strong>{' '}
-                                  {s
-                                    ? `${s.brand} ${s.name} · ${s.flavor} ${s.weightGrams}g`
-                                    : rule.matchValue}
-                                </span>
-                                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                                  {rule.totalAvailablePool} disp.
-                                </span>
-                              </div>
-                            );
-                          })}
-                      </div>
-                    )}
-
-                    {hasFlexibleRules && autoFill && (
-                      <p className="text-xs text-slate-600">
-                        Las cuotas por marca/categoría se asignarán automáticamente priorizando la fecha de vencimiento más próxima (FEFO).
-                      </p>
-                    )}
-
-                    {hasFlexibleRules && !autoFill && (
-                      <div className="space-y-4">
-                        {selectedPack.resolvedRules
-                          .filter((r) => r.ruleType !== 'sku')
-                          .map((rule) => {
-                            const requiredTotal = rule.requiredQty * quantity;
-                            const currentSum = rule.matchingSkus.reduce(
-                              (acc, s) => acc + (slotCounts[`${rule.id}:${s.skuId}`] || 0),
-                              0
-                            );
-                            return (
-                              <div
-                                key={rule.id}
-                                className="space-y-2 border-t border-slate-100 pt-3 first:border-t-0 first:pt-0"
-                              >
-                                <div className="flex items-center justify-between text-xs">
-                                  <span className="font-semibold text-slate-800">
-                                    Regla: {rule.ruleType === 'brand' ? 'Marca' : 'Categoría'}{' '}
-                                    {rule.matchValue}
-                                  </span>
-                                  <span
-                                    className={`font-mono font-semibold tabular-nums ${
-                                      currentSum === requiredTotal
-                                        ? 'text-emerald-700'
-                                        : 'text-amber-700'
-                                    }`}
-                                  >
-                                    {currentSum} / {requiredTotal} u.
-                                  </span>
-                                </div>
-
-                                {rule.matchingSkus.map((sku) => {
-                                  const key = `${rule.id}:${sku.skuId}`;
-                                  const val = slotCounts[key] || 0;
-                                  return (
-                                    <div
-                                      key={sku.skuId}
-                                      className="flex items-center justify-between gap-2 text-xs"
-                                    >
-                                      <div className="min-w-0">
-                                        <div className="truncate font-medium text-slate-800">
-                                          {sku.name} · {sku.flavor} ·{' '}
-                                          <span className="font-mono">{sku.weightGrams}g</span>
-                                        </div>
-                                        <div className="text-[11px] text-slate-400 tabular-nums">
-                                          {sku.stockDisponible} disp. · vence{' '}
-                                          {formatShortDate(sku.expiresAt)}
-                                        </div>
-                                      </div>
-                                      <div className="flex items-center gap-1.5 shrink-0">
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setSlotCounts({ ...slotCounts, [key]: Math.max(0, val - 1) })
-                                          }
-                                          className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-slate-300"
-                                        >
-                                          <Minus className="h-3.5 w-3.5" />
-                                        </button>
-                                        <input
-                                          type="number"
-                                          min={0}
-                                          max={sku.stockDisponible}
-                                          value={val}
-                                          onChange={(e) =>
-                                            setSlotCounts({
-                                              ...slotCounts,
-                                              [key]: Math.min(
-                                                sku.stockDisponible,
-                                                Math.max(0, parseInt(e.target.value, 10) || 0)
-                                              ),
-                                            })
-                                          }
-                                          className="h-10 w-14 rounded-md border border-slate-300 text-center font-mono text-xs"
-                                        />
-                                        <button
-                                          type="button"
-                                          onClick={() =>
-                                            setSlotCounts({
-                                              ...slotCounts,
-                                              [key]: Math.min(sku.stockDisponible, val + 1),
-                                            })
-                                          }
-                                          className="inline-flex h-10 w-10 items-center justify-center rounded-md border border-slate-300"
-                                        >
-                                          <Plus className="h-3.5 w-3.5" />
-                                        </button>
-                                      </div>
-                                    </div>
-                                  );
-                                })}
-                              </div>
-                            );
-                          })}
-                      </div>
-                    )}
-                  </div>
+                  <PackSlotBuilder
+                    pack={selectedPack}
+                    quantity={quantity}
+                    autoFill={autoFill}
+                    onChangeAutoFill={setAutoFill}
+                    slotCounts={slotCounts}
+                    onChangeSlotCounts={setSlotCounts}
+                    cartUsedBySku={cartUsedBySku}
+                  />
                 )}
 
-                <div className="flex justify-end">
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  {editingCartUid && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingCartUid(null);
+                        setQuantity(1);
+                        setSlotCounts({});
+                      }}
+                      className="inline-flex min-h-[44px] items-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                    >
+                      Cancelar edición
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={handleAddToCart}
                     className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-emerald-600 bg-white px-4 py-2 text-xs font-semibold text-emerald-700 hover:bg-emerald-50"
                   >
                     <ShoppingCart className="h-3.5 w-3.5" />
-                    <span>Agregar ítem al pedido</span>
+                    <span>
+                      {editingCartUid ? 'Guardar cambios del ítem' : 'Agregar ítem al pedido'}
+                    </span>
                   </button>
                 </div>
               </div>
@@ -1016,15 +924,30 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             </div>
                           )}
                         </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono font-semibold text-slate-800 tabular-nums">
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="font-mono font-semibold text-slate-800 tabular-nums mr-1">
                             {formatCLP(line.unitPriceCLP * line.quantity)}
                           </span>
+                          {line.itemType === 'pack' && (
+                            <button
+                              type="button"
+                              onClick={() => handleEditCartLine(line)}
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                              aria-label="Editar sabores del pack"
+                              title="Editar sabores del pack"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() =>
-                              setCartItems((prev) => prev.filter((c) => c.uid !== line.uid))
-                            }
+                            onClick={() => {
+                              if (editingCartUid === line.uid) {
+                                setEditingCartUid(null);
+                                setSlotCounts({});
+                              }
+                              setCartItems((prev) => prev.filter((c) => c.uid !== line.uid));
+                            }}
                             className="inline-flex h-9 w-9 items-center justify-center rounded-md text-slate-400 hover:text-red-600"
                             aria-label="Quitar del pedido"
                           >
