@@ -1,0 +1,81 @@
+import crypto from 'crypto';
+import type { NextFunction, Request, Response } from 'express';
+import { adminAuth } from '../src/lib/firebase-admin.ts';
+import { ForbiddenAccessError, getOrCreateAuthorizedUser, type AppUser } from '../src/db/users.ts';
+
+export interface AuthenticatedRequest extends Request {
+  user?: AppUser;
+}
+
+export async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Sesión requerida. Inicia sesión con Google.' });
+    return;
+  }
+
+  const token = authHeader.slice(7).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Token de sesión inválido.' });
+    return;
+  }
+
+  try {
+    const decodedToken = await adminAuth.verifyIdToken(token);
+    const email = decodedToken.email;
+    if (!email) {
+      res.status(403).json({ error: 'La cuenta Google debe tener un correo asociado.' });
+      return;
+    }
+
+    const appUser = await getOrCreateAuthorizedUser(
+      decodedToken.uid,
+      email,
+      typeof decodedToken.name === 'string' ? decodedToken.name : undefined
+    );
+    req.user = appUser;
+    next();
+  } catch (error) {
+    if (error instanceof ForbiddenAccessError) {
+      res.status(403).json({ error: error.message });
+      return;
+    }
+    console.error('Error verifying Firebase ID token:', error);
+    res.status(401).json({ error: 'Sesión inválida o expirada.' });
+  }
+}
+
+export function requireAdmin(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  if (!req.user || req.user.role !== 'admin') {
+    res.status(403).json({ error: 'Esta acción requiere permisos de administradora.' });
+    return;
+  }
+  next();
+}
+
+export function requireBotOrAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+): void {
+  const configuredBotKey = process.env.WHATSAPP_BOT_API_KEY?.trim();
+  const providedKey = req.headers['x-bot-api-key'];
+  if (
+    configuredBotKey &&
+    typeof providedKey === 'string' &&
+    providedKey.length === configuredBotKey.length &&
+    crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(configuredBotKey))
+  ) {
+    next();
+    return;
+  }
+  void requireAuth(req, res, next);
+}

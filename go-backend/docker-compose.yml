@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: bodegafit-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: bodegafit
+      POSTGRES_USER: bodegafit
+      POSTGRES_PASSWORD: devpassword_cambiar
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./migrations/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bodegafit -d bodegafit"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: bodegafit-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PORT: "8080"
+      ENV: "development"
+      DATABASE_URL: "postgres://bodegafit:devpassword_cambiar@postgres:5432/bodegafit?sslmode=disable"
+      JWT_SECRET: "dev_only_jwt_secret_cambiar_en_produccion"
+      WHATSAPP_BOT_API_KEY: "dev_only_bot_key_cambiar_en_produccion"
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000,http://localhost:5173"
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  pg_data:

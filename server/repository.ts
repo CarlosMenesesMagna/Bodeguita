@@ -1,0 +1,2371 @@
+import crypto from 'crypto';
+import { asc, desc, eq, inArray } from 'drizzle-orm';
+import { db } from '../src/db/index.ts';
+import {
+  feriaSessions,
+  orders,
+  packRules,
+  packs,
+  skus,
+  stockMovements,
+  systemSettings,
+} from '../src/db/schema.ts';
+import type {
+  FeriaSessionRecord,
+  OrderChannel,
+  OrderItemRecord,
+  OrderItemSelectionRecord,
+  OrderRecord,
+  PackRecord,
+  PackRuleRecord,
+  PackView,
+  SKURecord,
+  SKUView,
+  StockMovementRecord,
+  SystemSettings,
+} from './types.ts';
+
+export class DomainError extends Error {
+  status: number;
+  constructor(message: string, status = 409) {
+    super(message);
+    this.name = 'DomainError';
+    this.status = status;
+  }
+}
+
+export function defaultSystemSettings(): SystemSettings {
+  return {
+    reserveExpirationMinutes: 30,
+    globalMinStockThreshold: 25,
+    expirationAlertDays: 30,
+    targetMarginPct: 42,
+    defaultShippingCostCLP: 4990,
+    sessionDurationHours: 12,
+  };
+}
+
+export function toSKUView(sku: SKURecord): SKUView {
+  return {
+    ...sku,
+    stockDisponible: sku.stockFisico - sku.stockReservadoOnline - sku.stockEnFeria,
+  };
+}
+
+export function matchesPackRule(
+  sku: Pick<SKURecord, 'id' | 'brand' | 'category'>,
+  rule: PackRuleRecord
+): boolean {
+  if (rule.ruleType === 'sku') {
+    return Boolean(rule.skuId && sku.id === rule.skuId);
+  }
+  const target = rule.matchValue.trim().toLowerCase();
+  if (rule.ruleType === 'brand') {
+    return sku.brand.trim().toLowerCase() === target;
+  }
+  return sku.category.trim().toLowerCase() === target;
+}
+
+export function toPackView(pack: PackRecord, allSkus: SKURecord[]): PackView {
+  const activeSkus = allSkus.filter((s) => s.active).map(toSKUView);
+  let minConfigurable = Number.MAX_SAFE_INTEGER;
+
+  const resolvedRules = (pack.rules || []).map((rule) => {
+    const matching = activeSkus
+      .filter((s) => matchesPackRule(s, rule))
+      .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
+    const pool = matching.reduce((acc, s) => acc + Math.max(0, s.stockDisponible), 0);
+    const possible = rule.requiredQty > 0 ? Math.floor(pool / rule.requiredQty) : 0;
+    if (possible < minConfigurable) minConfigurable = possible;
+
+    return {
+      ...rule,
+      totalAvailablePool: pool,
+      matchingSkus: matching.map((m) => ({
+        skuId: m.id,
+        skuCode: m.skuCode,
+        brand: m.brand,
+        name: m.name,
+        flavor: m.flavor,
+        weightGrams: m.weightGrams,
+        expiresAt: m.expiresAt,
+        stockDisponible: Math.max(0, m.stockDisponible),
+      })),
+    };
+  });
+
+  return {
+    ...pack,
+    packsDisponibles:
+      resolvedRules.length === 0 || minConfigurable === Number.MAX_SAFE_INTEGER ? 0 : minConfigurable,
+    resolvedRules,
+  };
+}
+
+export interface ReserveOrderItemInput {
+  itemType: 'sku' | 'pack';
+  skuId?: string;
+  packId?: string;
+  quantity: number;
+  autoFill?: boolean;
+  selections?: Array<{ ruleId?: string; skuId: string; quantity: number }>;
+}
+
+export interface CreateOrderInput {
+  channel: OrderChannel;
+  customerName: string;
+  customerPhone: string;
+  shippingRegion: string;
+  shippingAddress?: string;
+  shippingCostCLP?: number;
+  discountCLP?: number;
+  notes?: string;
+  reserveMinutes?: number;
+  items: ReserveOrderItemInput[];
+}
+
+export function computeOrderReservationPlan(params: {
+  allSkus: SKURecord[];
+  allPacks: PackRecord[];
+  input: CreateOrderInput;
+  defaultReserveMinutes: number;
+  nextSequenceNumber: number;
+}): {
+  order: OrderRecord;
+  skuDemand: Map<string, number>;
+  movements: StockMovementRecord[];
+  actorEmail?: string;
+} {
+  const { allSkus, allPacks, input, defaultReserveMinutes, nextSequenceNumber } = params;
+
+  if (!input.items || input.items.length === 0) {
+    throw new DomainError('El pedido debe incluir al menos un ítem.', 400);
+  }
+  if (!input.customerName?.trim() || !input.customerPhone?.trim()) {
+    throw new DomainError('Nombre y teléfono del cliente son obligatorios.', 400);
+  }
+
+  const availMap = new Map<string, number>();
+  for (const s of allSkus) {
+    if (s.active) {
+      availMap.set(s.id, s.stockFisico - s.stockReservadoOnline - s.stockEnFeria);
+    }
+  }
+
+  const fefoSkus = allSkus
+    .filter((s) => s.active)
+    .slice()
+    .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt) || a.id.localeCompare(b.id));
+
+  const skuDemand = new Map<string, number>();
+  const orderItems: OrderItemRecord[] = [];
+  let itemsSubtotalCLP = 0;
+
+  for (const item of input.items) {
+    if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+      throw new DomainError('La cantidad debe ser un entero mayor a 0.', 400);
+    }
+
+    if (item.itemType === 'sku') {
+      const sku = allSkus.find((s) => s.id === item.skuId && s.active);
+      if (!sku) throw new DomainError('SKU no encontrado o inactivo.', 404);
+      const avail = availMap.get(sku.id) ?? 0;
+      if (avail < item.quantity) {
+        throw new DomainError(
+          `Stock insuficiente para ${sku.brand} ${sku.name} ${sku.flavor} (${sku.weightGrams}g): disponible ${avail}, solicitado ${item.quantity}.`,
+          409
+        );
+      }
+      availMap.set(sku.id, avail - item.quantity);
+      skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + item.quantity);
+      itemsSubtotalCLP += sku.salePriceCLP * item.quantity;
+      orderItems.push({
+        id: `oi-${crypto.randomUUID().slice(0, 8)}`,
+        itemType: 'sku',
+        skuId: sku.id,
+        itemName: `${sku.brand} ${sku.name} ${sku.flavor} ${sku.weightGrams}g`,
+        quantity: item.quantity,
+        unitPriceCLP: sku.salePriceCLP,
+      });
+    } else if (item.itemType === 'pack') {
+      const pack = allPacks.find((p) => p.id === item.packId && p.active);
+      if (!pack) throw new DomainError('Pack no encontrado o inactivo.', 404);
+      if (!pack.rules || pack.rules.length === 0) {
+        throw new DomainError(`El pack ${pack.name} no tiene reglas configuradas.`, 400);
+      }
+
+      const selections: OrderItemSelectionRecord[] = [];
+      const hasExplicit = Boolean(item.selections && item.selections.length > 0);
+      const useAutoFill = Boolean(item.autoFill) || !hasExplicit;
+
+      if (useAutoFill) {
+        for (const rule of pack.rules) {
+          const needed = rule.requiredQty * item.quantity;
+          if (rule.ruleType === 'sku' && rule.skuId) {
+            const sku = allSkus.find((s) => s.id === rule.skuId && s.active);
+            if (!sku) throw new DomainError('SKU fijo del pack no encontrado o inactivo.', 404);
+            const avail = availMap.get(sku.id) ?? 0;
+            if (avail < needed) {
+              throw new DomainError(
+                `Stock insuficiente para ${sku.brand} ${sku.name} ${sku.flavor} (${sku.weightGrams}g): disponible ${avail}, requerido ${needed}.`,
+                409
+              );
+            }
+            availMap.set(sku.id, avail - needed);
+            skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + needed);
+            selections.push({
+              id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+              ruleId: rule.id,
+              skuId: sku.id,
+              skuCode: sku.skuCode,
+              brand: sku.brand,
+              name: sku.name,
+              flavor: sku.flavor,
+              weightGrams: sku.weightGrams,
+              quantity: needed,
+              expiresAt: sku.expiresAt,
+            });
+          } else {
+            let remaining = needed;
+            for (const cand of fefoSkus) {
+              if (remaining === 0) break;
+              if (!matchesPackRule(cand, rule)) continue;
+              const avail = availMap.get(cand.id) ?? 0;
+              if (avail <= 0) continue;
+              const take = Math.min(avail, remaining);
+              availMap.set(cand.id, avail - take);
+              remaining -= take;
+              skuDemand.set(cand.id, (skuDemand.get(cand.id) ?? 0) + take);
+              selections.push({
+                id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+                ruleId: rule.id,
+                skuId: cand.id,
+                skuCode: cand.skuCode,
+                brand: cand.brand,
+                name: cand.name,
+                flavor: cand.flavor,
+                weightGrams: cand.weightGrams,
+                quantity: take,
+                expiresAt: cand.expiresAt,
+              });
+            }
+            if (remaining > 0) {
+              throw new DomainError(
+                `Stock insuficiente para surtido FEFO de cuota ${rule.matchValue}: faltan ${remaining} u.`,
+                409
+              );
+            }
+          }
+        }
+      } else {
+        const ruleTotals = new Map<string, number>();
+
+        for (const rule of pack.rules) {
+          if (rule.ruleType !== 'sku' || !rule.skuId) continue;
+          const explicitlyProvided = item.selections!.some(
+            (s) => (s.ruleId && s.ruleId === rule.id) || s.skuId === rule.skuId
+          );
+          if (!explicitlyProvided) {
+            const needed = rule.requiredQty * item.quantity;
+            const sku = allSkus.find((s) => s.id === rule.skuId && s.active);
+            if (!sku) throw new DomainError('SKU fijo del pack no encontrado.', 404);
+            const avail = availMap.get(sku.id) ?? 0;
+            if (avail < needed) {
+              throw new DomainError(
+                `Stock insuficiente para SKU fijo ${sku.brand} ${sku.flavor} (${sku.weightGrams}g).`,
+                409
+              );
+            }
+            availMap.set(sku.id, avail - needed);
+            skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + needed);
+            ruleTotals.set(rule.id, needed);
+            selections.push({
+              id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+              ruleId: rule.id,
+              skuId: sku.id,
+              skuCode: sku.skuCode,
+              brand: sku.brand,
+              name: sku.name,
+              flavor: sku.flavor,
+              weightGrams: sku.weightGrams,
+              quantity: needed,
+              expiresAt: sku.expiresAt,
+            });
+          }
+        }
+
+        for (const sel of item.selections!) {
+          if (!Number.isInteger(sel.quantity) || sel.quantity <= 0) {
+            throw new DomainError('Cada sabor seleccionado debe tener una cantidad entera positiva.', 400);
+          }
+          const sku = allSkus.find((s) => s.id === sel.skuId && s.active);
+          if (!sku) {
+            throw new DomainError('Uno de los SKUs seleccionados no existe o está inactivo.', 404);
+          }
+          const matchedRule = pack.rules.find((r) => {
+            if (sel.ruleId && r.id !== sel.ruleId) return false;
+            return matchesPackRule(sku, r);
+          });
+          if (!matchedRule) {
+            throw new DomainError(
+              `El producto ${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g) no corresponde a ninguna regla del pack.`,
+              400
+            );
+          }
+          const avail = availMap.get(sku.id) ?? 0;
+          if (avail < sel.quantity) {
+            throw new DomainError(
+              `Stock insuficiente para ${sku.brand} ${sku.name} (${sku.flavor}): disponible ${avail}, solicitado ${sel.quantity}.`,
+              409
+            );
+          }
+          availMap.set(sku.id, avail - sel.quantity);
+          skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + sel.quantity);
+          ruleTotals.set(matchedRule.id, (ruleTotals.get(matchedRule.id) ?? 0) + sel.quantity);
+          selections.push({
+            id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+            ruleId: matchedRule.id,
+            skuId: sku.id,
+            skuCode: sku.skuCode,
+            brand: sku.brand,
+            name: sku.name,
+            flavor: sku.flavor,
+            weightGrams: sku.weightGrams,
+            quantity: sel.quantity,
+            expiresAt: sku.expiresAt,
+          });
+        }
+
+        for (const rule of pack.rules) {
+          const expected = rule.requiredQty * item.quantity;
+          const actual = ruleTotals.get(rule.id) ?? 0;
+          if (actual !== expected) {
+            throw new DomainError(
+              `La regla "${rule.matchValue}" exige exactamente ${expected} unidades (recibidas: ${actual}).`,
+              400
+            );
+          }
+        }
+      }
+
+      totalItemsCheck(selections);
+      itemsSubtotalCLP += pack.salePriceCLP * item.quantity;
+      orderItems.push({
+        id: `oi-${crypto.randomUUID().slice(0, 8)}`,
+        itemType: 'pack',
+        packId: pack.id,
+        itemName: pack.name,
+        quantity: item.quantity,
+        unitPriceCLP: pack.salePriceCLP,
+        autoFill: useAutoFill,
+        selections,
+      });
+    } else {
+      throw new DomainError('Tipo de ítem inválido.', 400);
+    }
+  }
+
+  const shippingCostCLP = Math.max(0, Math.round(Number(input.shippingCostCLP) || 0));
+  const discountCLP = Math.max(0, Math.round(Number(input.discountCLP) || 0));
+  const totalCLP = Math.max(0, itemsSubtotalCLP + shippingCostCLP - discountCLP);
+
+  const now = new Date();
+  const reserveMins =
+    input.reserveMinutes && input.reserveMinutes > 0 ? input.reserveMinutes : defaultReserveMinutes;
+  const orderNumber = `MLV-${now.getFullYear()}-${String(nextSequenceNumber).padStart(3, '0')}`;
+  const orderId = `ord-${crypto.randomUUID().slice(0, 8)}`;
+
+  const skuAllocations: Array<{ skuId: string; qty: number; unitCostCLP: number }> = [];
+  const movements: StockMovementRecord[] = [];
+  const skuMap = new Map(allSkus.map((s) => [s.id, s]));
+
+  for (const [skuId, qty] of skuDemand.entries()) {
+    const sku = skuMap.get(skuId)!;
+    skuAllocations.push({ skuId, qty, unitCostCLP: sku.unitCostCLP });
+    movements.push({
+      id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+      skuId: sku.id,
+      skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+      movementType: 'online_reserve',
+      deltaFisico: 0,
+      deltaOnline: qty,
+      deltaFeria: 0,
+      referenceId: orderId,
+      actorEmail: '',
+      note: `Reserva temporal ${orderNumber} (${input.channel})`,
+      createdAt: now.toISOString(),
+    });
+  }
+
+  const order: OrderRecord = {
+    id: orderId,
+    orderNumber,
+    channel: input.channel || 'whatsapp_bot',
+    customerName: input.customerName.trim(),
+    customerPhone: input.customerPhone.trim(),
+    shippingRegion: input.shippingRegion?.trim() || 'RM Santiago',
+    shippingAddress: input.shippingAddress?.trim() || '',
+    shippingCostCLP,
+    discountCLP,
+    status: 'pendiente_pago',
+    totalCLP,
+    paymentProofRef: '',
+    notes: input.notes?.trim() || '',
+    pickedLines: {},
+    reservedUntil: new Date(now.getTime() + reserveMins * 60 * 1000).toISOString(),
+    createdAt: now.toISOString(),
+    updatedAt: now.toISOString(),
+    items: orderItems,
+    skuAllocations,
+  };
+
+  return { order, skuDemand, movements };
+}
+
+function totalItemsCheck(selections: OrderItemSelectionRecord[]) {
+  if (selections.length === 0) {
+    throw new DomainError('El pack debe incluir al menos un SKU asignado.', 400);
+  }
+}
+
+let seedInitPromise: Promise<void> | null = null;
+
+export async function ensureDatabaseSeeded(): Promise<void> {
+  if (!seedInitPromise) {
+    seedInitPromise = runSeedIfNeeded().catch((err) => {
+      seedInitPromise = null;
+      throw err;
+    });
+  }
+  await seedInitPromise;
+}
+
+async function runSeedIfNeeded(): Promise<void> {
+  try {
+    await db.transaction(async (tx) => {
+      const [settingsRow] = await tx
+        .select()
+        .from(systemSettings)
+        .where(eq(systemSettings.id, 1))
+        .for('update');
+
+      if (settingsRow?.seeded) {
+        return;
+      }
+
+      const existingSkus = await tx.select({ id: skus.id }).from(skus).limit(1);
+      if (existingSkus.length > 0) {
+        await tx
+          .insert(systemSettings)
+          .values({ id: 1, ...defaultSystemSettings(), seeded: true })
+          .onConflictDoUpdate({
+            target: systemSettings.id,
+            set: { seeded: true },
+          });
+        return;
+      }
+
+      await tx
+        .insert(systemSettings)
+        .values({ id: 1, ...defaultSystemSettings(), seeded: true })
+        .onConflictDoUpdate({
+          target: systemSettings.id,
+          set: { seeded: true },
+        });
+
+      const now = new Date();
+      const isoNow = now.toISOString();
+      const hoursAgo = (h: number) => new Date(now.getTime() - h * 3600 * 1000).toISOString();
+      const minsFromNow = (m: number) => new Date(now.getTime() + m * 60 * 1000).toISOString();
+      const daysFromNow = (d: number) => new Date(now.getTime() + d * 86400 * 1000).toISOString().slice(0, 10);
+
+      const seedSkus: SKURecord[] = [
+        { id: 'sku-mizo-frambuesa', skuCode: 'MIZ-FRAM-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate & Frambuesa', weightGrams: 30, category: 'Colación dulce', stockFisico: 240, stockReservadoOnline: 8, stockEnFeria: 0, minStock: 40, unitCostCLP: 620, salePriceCLP: 1190, expiresAt: daysFromNow(145), active: true, updatedAt: isoNow },
+        { id: 'sku-mizo-manjar', skuCode: 'MIZ-MANJ-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate Leche Manjar', weightGrams: 30, category: 'Colación dulce', stockFisico: 195, stockReservadoOnline: 6, stockEnFeria: 0, minStock: 40, unitCostCLP: 620, salePriceCLP: 1190, expiresAt: daysFromNow(130), active: true, updatedAt: isoNow },
+        { id: 'sku-mizo-blanco', skuCode: 'MIZ-BLAN-100', brand: 'Mizo', name: 'Tableta Arroz Bañado', flavor: 'Choco Naranja', weightGrams: 100, category: 'Colación dulce', stockFisico: 160, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 35, unitCostCLP: 1150, salePriceCLP: 2190, expiresAt: daysFromNow(115), active: true, updatedAt: isoNow },
+        { id: 'sku-tika-nativa', skuCode: 'TIK-NATI-135', brand: 'Tika', name: 'Papas Nativas Chips', flavor: 'Sal de Mar Cahuil', weightGrams: 135, category: 'Snack salado', stockFisico: 180, stockReservadoOnline: 2, stockEnFeria: 0, minStock: 30, unitCostCLP: 1490, salePriceCLP: 2590, expiresAt: daysFromNow(180), active: true, updatedAt: isoNow },
+        { id: 'sku-tika-camote', skuCode: 'TIK-CAMO-135', brand: 'Tika', name: 'Tortilla Chips Camote', flavor: 'Merkén Ahumado', weightGrams: 135, category: 'Snack salado', stockFisico: 142, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 30, unitCostCLP: 1550, salePriceCLP: 2690, expiresAt: daysFromNow(160), active: true, updatedAt: isoNow },
+        { id: 'sku-tika-stix', skuCode: 'TIK-STIX-90', brand: 'Tika', name: 'Veggie Stix', flavor: 'Betarraga & Quinoa', weightGrams: 90, category: 'Snack salado', stockFisico: 38, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 40, unitCostCLP: 1290, salePriceCLP: 2290, expiresAt: daysFromNow(22), active: true, updatedAt: isoNow },
+        { id: 'sku-underfive-cacao', skuCode: 'UND-CACA-45', brand: 'Underfive', name: 'Barra Proteica 15g', flavor: 'Cacao Avellana', weightGrams: 45, category: 'Proteico', stockFisico: 280, stockReservadoOnline: 4, stockEnFeria: 0, minStock: 50, unitCostCLP: 1180, salePriceCLP: 2190, expiresAt: daysFromNow(210), active: true, updatedAt: isoNow },
+        { id: 'sku-underfive-peanut', skuCode: 'UND-PEAN-45', brand: 'Underfive', name: 'Barra Proteica 15g', flavor: 'Mantequilla de Maní', weightGrams: 45, category: 'Proteico', stockFisico: 265, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 50, unitCostCLP: 1180, salePriceCLP: 2190, expiresAt: daysFromNow(200), active: true, updatedAt: isoNow },
+        { id: 'sku-underfive-cookies', skuCode: 'UND-COOK-45', brand: 'Underfive', name: 'Barra Proteica 15g', flavor: 'Cookies & Cream', weightGrams: 45, category: 'Proteico', stockFisico: 210, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 45, unitCostCLP: 1220, salePriceCLP: 2290, expiresAt: daysFromNow(190), active: true, updatedAt: isoNow },
+        { id: 'sku-nutriza-mix', skuCode: 'NUT-MIXT-200', brand: 'Nutriza', name: 'Mix Frutos Secos', flavor: 'Almendra, Nuez & Cranberry', weightGrams: 200, category: 'Frutos secos', stockFisico: 145, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 25, unitCostCLP: 2350, salePriceCLP: 3990, expiresAt: daysFromNow(25), active: true, updatedAt: isoNow },
+        { id: 'sku-nutriza-granola', skuCode: 'NUT-GRAN-350', brand: 'Nutriza', name: 'Granola Proteica Sin Azúcar', flavor: 'Cacao & Coco Tostado', weightGrams: 350, category: 'Desayuno', stockFisico: 110, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 20, unitCostCLP: 2790, salePriceCLP: 4690, expiresAt: daysFromNow(175), active: true, updatedAt: isoNow },
+        { id: 'sku-wild-protein', skuCode: 'WLD-BITE-60', brand: 'Wild Foods', name: 'Protein Bites', flavor: 'Dark Chocolate & Almendra', weightGrams: 60, category: 'Proteico', stockFisico: 22, stockReservadoOnline: 0, stockEnFeria: 0, minStock: 30, unitCostCLP: 1380, salePriceCLP: 2490, expiresAt: daysFromNow(95), active: true, updatedAt: isoNow },
+      ];
+
+      await tx.insert(skus).values(seedSkus);
+
+      await tx.insert(packs).values([
+        {
+          id: 'pack-mizo-tika-20',
+          packCode: 'PK-MIZTIK-20',
+          name: 'Pack 10 Mizo + 10 Tika (Sabores a Elección)',
+          description: '10 unidades de Mizo (elige sabores) + 10 unidades de Tika (elige sabores) o surtido FEFO.',
+          salePriceCLP: 34990,
+          active: true,
+          createdAt: hoursAgo(80),
+        },
+        {
+          id: 'pack-mixto-naranja-6',
+          packCode: 'PK-NARAN-10',
+          name: 'Pack Mixto 6 Choco Naranja 100g + 4 Mizo 30g',
+          description: 'Incluye 6 tabletas Mizo Choco Naranja 100g fijas + 4 Mizo 30g de sabor a elección.',
+          salePriceCLP: 16990,
+          active: true,
+          createdAt: hoursAgo(75),
+        },
+        {
+          id: 'pack-tiktok-viral',
+          packCode: 'PK-TIKTOK-10',
+          name: 'Pack Viral TikTok Live (Fijo 10 u.)',
+          description: '4 Mizo Frambuesa 30g + 3 Mizo Manjar 30g + 2 Underfive Cacao 45g + 1 Tika Sal de Mar 135g',
+          salePriceCLP: 14990,
+          active: true,
+          createdAt: hoursAgo(72),
+        },
+      ]);
+
+      await tx.insert(packRules).values([
+        { id: 'rule-mizo-10', packId: 'pack-mizo-tika-20', ruleType: 'brand', skuId: null, matchValue: 'Mizo', requiredQty: 10 },
+        { id: 'rule-tika-10', packId: 'pack-mizo-tika-20', ruleType: 'brand', skuId: null, matchValue: 'Tika', requiredQty: 10 },
+        { id: 'rule-naranja-6', packId: 'pack-mixto-naranja-6', ruleType: 'sku', skuId: 'sku-mizo-blanco', matchValue: 'Mizo Tableta Arroz Bañado · Choco Naranja 100g', requiredQty: 6 },
+        { id: 'rule-mizo-extra-4', packId: 'pack-mixto-naranja-6', ruleType: 'brand', skuId: null, matchValue: 'Mizo', requiredQty: 4 },
+        { id: 'rule-tt-1', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-mizo-frambuesa', matchValue: 'Mizo Chocolate & Frambuesa 30g', requiredQty: 4 },
+        { id: 'rule-tt-2', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-mizo-manjar', matchValue: 'Mizo Chocolate Leche Manjar 30g', requiredQty: 3 },
+        { id: 'rule-tt-3', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-underfive-cacao', matchValue: 'Underfive Cacao Avellana 45g', requiredQty: 2 },
+        { id: 'rule-tt-4', packId: 'pack-tiktok-viral', ruleType: 'sku', skuId: 'sku-tika-nativa', matchValue: 'Tika Sal de Mar Cahuil 135g', requiredQty: 1 },
+      ]);
+
+      await tx.insert(orders).values([
+        {
+          id: 'ord-1001',
+          orderNumber: 'MLV-2026-101',
+          channel: 'whatsapp_bot',
+          customerName: 'Camila Valdivia',
+          customerPhone: '+56 9 8412 3390',
+          shippingRegion: 'Valparaíso (Viña del Mar)',
+          shippingAddress: 'Av. Libertad 1140, Depto 502',
+          shippingCostCLP: 4990,
+          discountCLP: 0,
+          status: 'pendiente_pago',
+          totalCLP: 34970,
+          paymentProofRef: '',
+          notes: 'Reserva generada por Bot WhatsApp tras Live',
+          pickedLines: {},
+          reservedUntil: minsFromNow(25),
+          createdAt: hoursAgo(1),
+          updatedAt: hoursAgo(1),
+          items: [
+            {
+              id: 'oi-1',
+              itemType: 'pack',
+              packId: 'pack-tiktok-viral',
+              itemName: 'Pack Viral TikTok Live (Fijo 10 u.)',
+              quantity: 2,
+              unitPriceCLP: 14990,
+              autoFill: false,
+              selections: [
+                { id: 'sel-1', skuId: 'sku-mizo-frambuesa', skuCode: 'MIZ-FRAM-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate & Frambuesa', weightGrams: 30, quantity: 8, expiresAt: daysFromNow(145) },
+                { id: 'sel-2', skuId: 'sku-mizo-manjar', skuCode: 'MIZ-MANJ-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate Leche Manjar', weightGrams: 30, quantity: 6, expiresAt: daysFromNow(130) },
+                { id: 'sel-3', skuId: 'sku-underfive-cacao', skuCode: 'UND-CACA-45', brand: 'Underfive', name: 'Barra Proteica 15g', flavor: 'Cacao Avellana', weightGrams: 45, quantity: 4, expiresAt: daysFromNow(210) },
+                { id: 'sel-4', skuId: 'sku-tika-nativa', skuCode: 'TIK-NATI-135', brand: 'Tika', name: 'Papas Nativas Chips', flavor: 'Sal de Mar Cahuil', weightGrams: 135, quantity: 2, expiresAt: daysFromNow(180) },
+              ],
+            },
+          ],
+          skuAllocations: [
+            { skuId: 'sku-mizo-frambuesa', qty: 8, unitCostCLP: 620 },
+            { skuId: 'sku-mizo-manjar', qty: 6, unitCostCLP: 620 },
+            { skuId: 'sku-underfive-cacao', qty: 4, unitCostCLP: 1180 },
+            { skuId: 'sku-tika-nativa', qty: 2, unitCostCLP: 1490 },
+          ],
+        },
+        {
+          id: 'ord-1003',
+          orderNumber: 'MLV-2026-099',
+          channel: 'instagram',
+          customerName: 'Francisca Muñoz',
+          customerPhone: '+56 9 6521 4401',
+          shippingRegion: 'RM Santiago (Providencia)',
+          shippingAddress: 'Av. Providencia 1980, Of 404',
+          shippingCostCLP: 3990,
+          discountCLP: 0,
+          status: 'pagado',
+          totalCLP: 38980,
+          paymentProofRef: 'MP-9921041',
+          notes: 'Pack elegible confirmado · Listo para armar caja y enviar por Blue Express',
+          pickedLines: {},
+          paidAt: hoursAgo(4),
+          createdAt: hoursAgo(6),
+          updatedAt: hoursAgo(4),
+          items: [
+            {
+              id: 'oi-14',
+              itemType: 'pack',
+              packId: 'pack-mizo-tika-20',
+              itemName: 'Pack 10 Mizo + 10 Tika (Sabores a Elección)',
+              quantity: 1,
+              unitPriceCLP: 34990,
+              autoFill: false,
+              selections: [
+                { id: 'sel-101', ruleId: 'rule-mizo-10', skuId: 'sku-mizo-blanco', skuCode: 'MIZ-BLAN-100', brand: 'Mizo', name: 'Tableta Arroz Bañado', flavor: 'Choco Naranja', weightGrams: 100, quantity: 6, expiresAt: daysFromNow(115) },
+                { id: 'sel-102', ruleId: 'rule-mizo-10', skuId: 'sku-mizo-frambuesa', skuCode: 'MIZ-FRAM-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate & Frambuesa', weightGrams: 30, quantity: 4, expiresAt: daysFromNow(145) },
+                { id: 'sel-103', ruleId: 'rule-tika-10', skuId: 'sku-tika-nativa', skuCode: 'TIK-NATI-135', brand: 'Tika', name: 'Papas Nativas Chips', flavor: 'Sal de Mar Cahuil', weightGrams: 135, quantity: 5, expiresAt: daysFromNow(180) },
+                { id: 'sel-104', ruleId: 'rule-tika-10', skuId: 'sku-tika-camote', skuCode: 'TIK-CAMO-135', brand: 'Tika', name: 'Tortilla Chips Camote', flavor: 'Merkén Ahumado', weightGrams: 135, quantity: 5, expiresAt: daysFromNow(160) },
+              ],
+            },
+          ],
+          skuAllocations: [
+            { skuId: 'sku-mizo-blanco', qty: 6, unitCostCLP: 1150 },
+            { skuId: 'sku-mizo-frambuesa', qty: 4, unitCostCLP: 620 },
+            { skuId: 'sku-tika-nativa', qty: 5, unitCostCLP: 1490 },
+            { skuId: 'sku-tika-camote', qty: 5, unitCostCLP: 1550 },
+          ],
+        },
+        {
+          id: 'ord-1004',
+          orderNumber: 'MLV-2026-098',
+          channel: 'whatsapp_bot',
+          customerName: 'Sebastián Araya',
+          customerPhone: '+56 9 9102 5533',
+          shippingRegion: 'Los Lagos (Puerto Varas)',
+          shippingAddress: 'San José 415, Puerto Varas',
+          shippingCostCLP: 5990,
+          discountCLP: 0,
+          status: 'despachado',
+          totalCLP: 35970,
+          paymentProofRef: 'TRANSF-BC-5510',
+          notes: 'Enviado por Chilexpress OT #8823140',
+          pickedLines: {},
+          paidAt: hoursAgo(28),
+          dispatchedAt: hoursAgo(20),
+          createdAt: hoursAgo(30),
+          updatedAt: hoursAgo(20),
+          items: [
+            {
+              id: 'oi-16',
+              itemType: 'pack',
+              packId: 'pack-tiktok-viral',
+              itemName: 'Pack Viral TikTok Live (Fijo 10 u.)',
+              quantity: 2,
+              unitPriceCLP: 14990,
+              autoFill: false,
+              selections: [
+                { id: 'sel-201', skuId: 'sku-mizo-frambuesa', skuCode: 'MIZ-FRAM-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate & Frambuesa', weightGrams: 30, quantity: 8, expiresAt: daysFromNow(145) },
+                { id: 'sel-202', skuId: 'sku-mizo-manjar', skuCode: 'MIZ-MANJ-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate Leche Manjar', weightGrams: 30, quantity: 6, expiresAt: daysFromNow(130) },
+                { id: 'sel-203', skuId: 'sku-underfive-cacao', skuCode: 'UND-CACA-45', brand: 'Underfive', name: 'Barra Proteica 15g', flavor: 'Cacao Avellana', weightGrams: 45, quantity: 4, expiresAt: daysFromNow(210) },
+                { id: 'sel-204', skuId: 'sku-tika-nativa', skuCode: 'TIK-NATI-135', brand: 'Tika', name: 'Papas Nativas Chips', flavor: 'Sal de Mar Cahuil', weightGrams: 135, quantity: 2, expiresAt: daysFromNow(180) },
+              ],
+            },
+          ],
+          skuAllocations: [
+            { skuId: 'sku-mizo-frambuesa', qty: 8, unitCostCLP: 620 },
+            { skuId: 'sku-mizo-manjar', qty: 6, unitCostCLP: 620 },
+            { skuId: 'sku-underfive-cacao', qty: 4, unitCostCLP: 1180 },
+            { skuId: 'sku-tika-nativa', qty: 2, unitCostCLP: 1490 },
+          ],
+        },
+      ]);
+
+      const lastSunday = new Date(now.getTime() - 4 * 86400 * 1000);
+      await tx.insert(feriaSessions).values({
+        id: 'feria-colina-prev',
+        location: 'Feria Libre Colina (Domingo)',
+        sessionDate: lastSunday.toISOString().slice(0, 10),
+        status: 'cerrada',
+        openedBy: 'Administradora Melivilu',
+        closedBy: 'Administradora Melivilu',
+        estimatedRevenueCLP: 367390,
+        notes: 'Excelente rotación de barras Underfive y Mizo Frambuesa antes de las 13:00.',
+        openedAt: new Date(lastSunday.getTime()).toISOString(),
+        closedAt: new Date(lastSunday.getTime() + 7 * 3600 * 1000).toISOString(),
+        items: [
+          { skuId: 'sku-mizo-frambuesa', skuCode: 'MIZ-FRAM-30', brand: 'Mizo', name: 'Arroz Inflado Bañado', flavor: 'Chocolate & Frambuesa', weightGrams: 30, loadedQty: 80, leftoverQty: 11, soldQty: 69, unitCostCLP: 620, unitPriceCLP: 1190 },
+          { skuId: 'sku-underfive-cacao', skuCode: 'UND-CACA-45', brand: 'Underfive', name: 'Barra Proteica 15g', flavor: 'Cacao Avellana', weightGrams: 45, loadedQty: 70, leftoverQty: 9, soldQty: 61, unitCostCLP: 1180, unitPriceCLP: 2190 },
+          { skuId: 'sku-tika-nativa', skuCode: 'TIK-NATI-135', brand: 'Tika', name: 'Papas Nativas Chips', flavor: 'Sal de Mar Cahuil', weightGrams: 135, loadedQty: 45, leftoverQty: 8, soldQty: 37, unitCostCLP: 1490, unitPriceCLP: 2590 },
+          { skuId: 'sku-nutriza-mix', skuCode: 'NUT-MIXT-200', brand: 'Nutriza', name: 'Mix Frutos Secos', flavor: 'Almendra, Nuez & Cranberry', weightGrams: 200, loadedQty: 20, leftoverQty: 6, soldQty: 14, unitCostCLP: 2350, unitPriceCLP: 3990 },
+        ],
+      });
+
+      await tx.insert(stockMovements).values({
+        id: 'mov-seed-1',
+        skuId: 'sku-mizo-frambuesa',
+        skuName: 'Mizo Arroz Inflado Bañado (Chocolate & Frambuesa 30g)',
+        movementType: 'online_reserve',
+        deltaFisico: 0,
+        deltaOnline: 8,
+        deltaFeria: 0,
+        referenceId: 'ord-1001',
+        actorEmail: 'sistema@melivilu.cl',
+        note: 'Reserva de ejemplo inicial MLV-2026-101',
+        createdAt: hoursAgo(1),
+      });
+    });
+  } catch (error) {
+    console.error('Database seed failed:', error);
+    throw new Error('No se pudo inicializar la base de datos.', { cause: error });
+  }
+}
+
+export async function getSettings(): Promise<SystemSettings> {
+  await ensureDatabaseSeeded();
+  try {
+    const [row] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
+    if (!row) return defaultSystemSettings();
+    return {
+      reserveExpirationMinutes: row.reserveExpirationMinutes,
+      globalMinStockThreshold: row.globalMinStockThreshold,
+      expirationAlertDays: row.expirationAlertDays,
+      targetMarginPct: row.targetMarginPct,
+      defaultShippingCostCLP: row.defaultShippingCostCLP,
+      sessionDurationHours: row.sessionDurationHours,
+    };
+  } catch (error) {
+    console.error('Database query failed (getSettings):', error);
+    throw new Error('No se pudieron cargar los parámetros del sistema.', { cause: error });
+  }
+}
+
+export async function updateSettings(patch: Partial<SystemSettings>): Promise<SystemSettings> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [cur] = await tx.select().from(systemSettings).where(eq(systemSettings.id, 1)).for('update');
+      const next = {
+        reserveExpirationMinutes:
+          typeof patch.reserveExpirationMinutes === 'number'
+            ? Math.max(5, Math.min(1440, Math.round(patch.reserveExpirationMinutes)))
+            : cur?.reserveExpirationMinutes ?? 30,
+        globalMinStockThreshold:
+          typeof patch.globalMinStockThreshold === 'number'
+            ? Math.max(0, Math.round(patch.globalMinStockThreshold))
+            : cur?.globalMinStockThreshold ?? 25,
+        expirationAlertDays:
+          typeof patch.expirationAlertDays === 'number'
+            ? Math.max(1, Math.min(365, Math.round(patch.expirationAlertDays)))
+            : cur?.expirationAlertDays ?? 30,
+        targetMarginPct:
+          typeof patch.targetMarginPct === 'number'
+            ? Math.max(0, Math.min(95, Number(patch.targetMarginPct.toFixed(1))))
+            : cur?.targetMarginPct ?? 42,
+        defaultShippingCostCLP:
+          typeof patch.defaultShippingCostCLP === 'number'
+            ? Math.max(0, Math.round(patch.defaultShippingCostCLP))
+            : cur?.defaultShippingCostCLP ?? 4990,
+        sessionDurationHours:
+          typeof patch.sessionDurationHours === 'number'
+            ? Math.max(1, Math.min(168, Math.round(patch.sessionDurationHours)))
+            : cur?.sessionDurationHours ?? 12,
+        updatedAt: new Date(),
+      };
+
+      await tx
+        .insert(systemSettings)
+        .values({ id: 1, ...next, seeded: true })
+        .onConflictDoUpdate({
+          target: systemSettings.id,
+          set: next,
+        });
+
+      return {
+        reserveExpirationMinutes: next.reserveExpirationMinutes,
+        globalMinStockThreshold: next.globalMinStockThreshold,
+        expirationAlertDays: next.expirationAlertDays,
+        targetMarginPct: next.targetMarginPct,
+        defaultShippingCostCLP: next.defaultShippingCostCLP,
+        sessionDurationHours: next.sessionDurationHours,
+      };
+    });
+  } catch (error) {
+    console.error('Database mutation failed (updateSettings):', error);
+    throw new Error('No se pudieron guardar los parámetros.', { cause: error });
+  }
+}
+
+export async function listActiveSKUs(): Promise<SKUView[]> {
+  await ensureDatabaseSeeded();
+  try {
+    const rows = await db
+      .select()
+      .from(skus)
+      .where(eq(skus.active, true))
+      .orderBy(asc(skus.brand), asc(skus.name), asc(skus.flavor));
+    return rows.map(toSKUView);
+  } catch (error) {
+    console.error('Database query failed (listActiveSKUs):', error);
+    throw new Error('No se pudo cargar el inventario.', { cause: error });
+  }
+}
+
+export async function createSKU(body: Partial<SKURecord>, actorEmail = ''): Promise<SKUView> {
+  await ensureDatabaseSeeded();
+  if (!body.skuCode?.trim() || !body.brand?.trim() || !body.name?.trim()) {
+    throw new DomainError('Código SKU, marca y nombre son obligatorios.', 400);
+  }
+
+  try {
+    return await db.transaction(async (tx) => {
+      const cleanCode = body.skuCode!.trim().toUpperCase();
+      const existing = await tx.select().from(skus).where(eq(skus.active, true));
+      if (existing.some((s) => s.skuCode.toLowerCase() === cleanCode.toLowerCase())) {
+        throw new DomainError('Ya existe un SKU activo con ese código.', 409);
+      }
+
+      const now = new Date().toISOString();
+      const sku: SKURecord = {
+        id: `sku-${crypto.randomUUID().slice(0, 8)}`,
+        skuCode: cleanCode,
+        brand: body.brand!.trim(),
+        name: body.name!.trim(),
+        flavor: body.flavor?.trim() || 'Original',
+        weightGrams: Math.max(1, Math.round(Number(body.weightGrams) || 30)),
+        category: body.category?.trim() || 'Snack saludable',
+        stockFisico: Math.max(0, Math.round(Number(body.stockFisico) || 0)),
+        stockReservadoOnline: 0,
+        stockEnFeria: 0,
+        minStock: Math.max(0, Math.round(Number(body.minStock) || 0)),
+        unitCostCLP: Math.max(0, Math.round(Number(body.unitCostCLP) || 0)),
+        salePriceCLP: Math.max(100, Math.round(Number(body.salePriceCLP) || 1000)),
+        expiresAt: body.expiresAt || new Date(Date.now() + 120 * 86400 * 1000).toISOString().slice(0, 10),
+        active: true,
+        updatedAt: now,
+      };
+
+      await tx.insert(skus).values(sku);
+
+      if (sku.stockFisico > 0) {
+        await tx.insert(stockMovements).values({
+          id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+          skuId: sku.id,
+          skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+          movementType: 'restock',
+          deltaFisico: sku.stockFisico,
+          deltaOnline: 0,
+          deltaFeria: 0,
+          actorEmail,
+          note: 'Ingreso inicial de SKU',
+          createdAt: now,
+        });
+      }
+
+      return toSKUView(sku);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (createSKU):', error);
+    throw new Error('No se pudo crear el SKU.', { cause: error });
+  }
+}
+
+export async function updateSKU(id: string, body: Partial<SKURecord>, actorEmail = ''): Promise<SKUView> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [sku] = await tx.select().from(skus).where(eq(skus.id, id)).for('update');
+      if (!sku || !sku.active) throw new DomainError('SKU no encontrado.', 404);
+
+      const now = new Date().toISOString();
+      const nextFisico =
+        typeof body.stockFisico === 'number' && Number.isInteger(body.stockFisico)
+          ? body.stockFisico
+          : sku.stockFisico;
+
+      if (nextFisico < sku.stockReservadoOnline + sku.stockEnFeria) {
+        throw new DomainError(
+          `El stock físico (${nextFisico}) no puede ser menor al stock bloqueado online + feria (${sku.stockReservadoOnline + sku.stockEnFeria}).`,
+          409
+        );
+      }
+
+      const deltaFisico = nextFisico - sku.stockFisico;
+      const updatedValues = {
+        brand: body.brand?.trim() || sku.brand,
+        name: body.name?.trim() || sku.name,
+        flavor: body.flavor?.trim() || sku.flavor,
+        category: body.category?.trim() || sku.category,
+        weightGrams:
+          typeof body.weightGrams === 'number' && body.weightGrams > 0
+            ? Math.round(body.weightGrams)
+            : sku.weightGrams,
+        stockFisico: nextFisico,
+        minStock:
+          typeof body.minStock === 'number' && body.minStock >= 0
+            ? Math.round(body.minStock)
+            : sku.minStock,
+        unitCostCLP:
+          typeof body.unitCostCLP === 'number' && body.unitCostCLP >= 0
+            ? Math.round(body.unitCostCLP)
+            : sku.unitCostCLP,
+        salePriceCLP:
+          typeof body.salePriceCLP === 'number' && body.salePriceCLP > 0
+            ? Math.round(body.salePriceCLP)
+            : sku.salePriceCLP,
+        expiresAt: body.expiresAt || sku.expiresAt,
+        updatedAt: now,
+      };
+
+      const [updated] = await tx
+        .update(skus)
+        .set(updatedValues)
+        .where(eq(skus.id, id))
+        .returning();
+
+      if (deltaFisico !== 0) {
+        await tx.insert(stockMovements).values({
+          id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+          skuId: updated.id,
+          skuName: `${updated.brand} ${updated.name} (${updated.flavor} ${updated.weightGrams}g)`,
+          movementType: deltaFisico > 0 ? 'restock' : 'merma',
+          deltaFisico,
+          deltaOnline: 0,
+          deltaFeria: 0,
+          actorEmail,
+          note: 'Actualización manual en ficha de producto',
+          createdAt: now,
+        });
+      }
+
+      return toSKUView(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (updateSKU):', error);
+    throw new Error('No se pudo actualizar el SKU.', { cause: error });
+  }
+}
+
+export async function archiveSKU(id: string, force = false): Promise<void> {
+  await ensureDatabaseSeeded();
+  try {
+    await db.transaction(async (tx) => {
+      const [sku] = await tx.select().from(skus).where(eq(skus.id, id)).for('update');
+      if (!sku || !sku.active) throw new DomainError('SKU no encontrado.', 404);
+
+      const pendingOrders = await tx
+        .select()
+        .from(orders)
+        .where(eq(orders.status, 'pendiente_pago'));
+      const activeFerias = await tx
+        .select()
+        .from(feriaSessions)
+        .where(eq(feriaSessions.status, 'abierta'));
+
+      let realOnlineReserved = 0;
+      for (const o of pendingOrders) {
+        for (const a of o.skuAllocations) {
+          if (a.skuId === id) realOnlineReserved += a.qty;
+        }
+      }
+
+      let realFeriaLoaded = 0;
+      for (const f of activeFerias) {
+        for (const it of f.items) {
+          if (it.skuId === id) realFeriaLoaded += it.loadedQty;
+        }
+      }
+
+      if ((realOnlineReserved > 0 || realFeriaLoaded > 0) && !force) {
+        const reasons: string[] = [];
+        if (realOnlineReserved > 0) reasons.push(`${realOnlineReserved} u. en pedidos pendientes`);
+        if (realFeriaLoaded > 0) reasons.push(`${realFeriaLoaded} u. en feria abierta`);
+        throw new DomainError(
+          `Este SKU tiene ${reasons.join(' y ')}. Puedes cancelar el pedido/feria o confirmar eliminación forzada.`,
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+
+      // Si se fuerza eliminación, cancelamos órdenes pendiente_pago que contenían este SKU y liberamos sus demás reservas
+      if (force && realOnlineReserved > 0) {
+        for (const o of pendingOrders) {
+          if (!o.skuAllocations.some((a) => a.skuId === id)) continue;
+          for (const alloc of o.skuAllocations) {
+            if (alloc.skuId === id) continue;
+            const [otherSku] = await tx.select().from(skus).where(eq(skus.id, alloc.skuId)).for('update');
+            if (otherSku) {
+              await tx
+                .update(skus)
+                .set({
+                  stockReservadoOnline: Math.max(0, otherSku.stockReservadoOnline - alloc.qty),
+                  updatedAt: now,
+                })
+                .where(eq(skus.id, otherSku.id));
+            }
+          }
+          await tx
+            .update(orders)
+            .set({
+              status: 'cancelado',
+              notes: o.notes ? `${o.notes} · Cancelado al eliminar SKU` : 'Cancelado al eliminar SKU',
+              updatedAt: now,
+            })
+            .where(eq(orders.id, o.id));
+        }
+      }
+
+      // Quitar reglas de packs que dependían de este SKU específico; si un pack queda sin reglas, desactivarlo
+      const impactedRules = await tx.select().from(packRules).where(eq(packRules.skuId, id));
+      if (impactedRules.length > 0) {
+        const impactedPackIds = Array.from(new Set(impactedRules.map((r) => r.packId)));
+        await tx.delete(packRules).where(eq(packRules.skuId, id));
+        for (const packId of impactedPackIds) {
+          const remaining = await tx.select().from(packRules).where(eq(packRules.packId, packId));
+          if (remaining.length === 0) {
+            await tx.update(packs).set({ active: false }).where(eq(packs.id, packId));
+          }
+        }
+      }
+
+      await tx
+        .update(skus)
+        .set({
+          active: false,
+          stockReservadoOnline: 0,
+          stockEnFeria: force ? 0 : realFeriaLoaded,
+          updatedAt: now,
+        })
+        .where(eq(skus.id, id));
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (archiveSKU):', error);
+    throw new Error('No se pudo eliminar el SKU.', { cause: error });
+  }
+}
+
+export async function adjustSKUStock(
+  id: string,
+  delta: number,
+  reason: string,
+  actorEmail = ''
+): Promise<SKUView> {
+  await ensureDatabaseSeeded();
+  if (!Number.isInteger(delta) || delta === 0) {
+    throw new DomainError('El ajuste debe ser un entero distinto de 0.', 400);
+  }
+
+  try {
+    return await db.transaction(async (tx) => {
+      const [sku] = await tx.select().from(skus).where(eq(skus.id, id)).for('update');
+      if (!sku || !sku.active) throw new DomainError('SKU no encontrado.', 404);
+
+      const nextFisico = sku.stockFisico + delta;
+      if (nextFisico < sku.stockReservadoOnline + sku.stockEnFeria) {
+        throw new DomainError(
+          'No puedes reducir el stock físico por debajo del stock reservado online + feria.',
+          409
+        );
+      }
+
+      const now = new Date().toISOString();
+      const [updated] = await tx
+        .update(skus)
+        .set({ stockFisico: nextFisico, updatedAt: now })
+        .where(eq(skus.id, id))
+        .returning();
+
+      await tx.insert(stockMovements).values({
+        id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+        skuId: sku.id,
+        skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+        movementType: delta > 0 ? 'restock' : 'merma',
+        deltaFisico: delta,
+        deltaOnline: 0,
+        deltaFeria: 0,
+        actorEmail,
+        note: reason.trim() || (delta > 0 ? 'Reposición bodega' : 'Ajuste / merma'),
+        createdAt: now,
+      });
+
+      return toSKUView(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (adjustSKUStock):', error);
+    throw new Error('No se pudo ajustar el stock.', { cause: error });
+  }
+}
+
+async function fetchPacksWithRules(includeInactive: boolean): Promise<PackRecord[]> {
+  const packRows = includeInactive
+    ? await db.select().from(packs).orderBy(desc(packs.createdAt))
+    : await db.select().from(packs).where(eq(packs.active, true)).orderBy(desc(packs.createdAt));
+
+  if (packRows.length === 0) return [];
+  const ruleRows = await db
+    .select()
+    .from(packRules)
+    .where(
+      inArray(
+        packRules.packId,
+        packRows.map((p) => p.id)
+      )
+    );
+
+  const rulesByPack = new Map<string, PackRuleRecord[]>();
+  for (const r of ruleRows) {
+    const arr = rulesByPack.get(r.packId) || [];
+    arr.push({
+      id: r.id,
+      ruleType: r.ruleType as 'sku' | 'brand' | 'category',
+      skuId: r.skuId ?? undefined,
+      matchValue: r.matchValue,
+      requiredQty: r.requiredQty,
+    });
+    rulesByPack.set(r.packId, arr);
+  }
+
+  return packRows.map((p) => ({
+    id: p.id,
+    packCode: p.packCode,
+    name: p.name,
+    description: p.description,
+    salePriceCLP: p.salePriceCLP,
+    active: p.active,
+    createdAt: p.createdAt,
+    rules: rulesByPack.get(p.id) || [],
+  }));
+}
+
+export async function listPackViews(includeInactive: boolean): Promise<PackView[]> {
+  await ensureDatabaseSeeded();
+  try {
+    const [packList, skuRows] = await Promise.all([
+      fetchPacksWithRules(includeInactive),
+      db.select().from(skus).where(eq(skus.active, true)),
+    ]);
+    return packList.map((p) => toPackView(p, skuRows));
+  } catch (error) {
+    console.error('Database query failed (listPackViews):', error);
+    throw new Error('No se pudieron cargar los packs.', { cause: error });
+  }
+}
+
+export async function createPack(input: {
+  packCode?: string;
+  name?: string;
+  description?: string;
+  salePriceCLP?: number;
+  rules?: Array<{ ruleType: 'sku' | 'brand' | 'category'; skuId?: string; matchValue?: string; requiredQty: number }>;
+}): Promise<PackView> {
+  await ensureDatabaseSeeded();
+  if (!input.packCode?.trim() || !input.name?.trim() || !input.rules || input.rules.length === 0) {
+    throw new DomainError('Código, nombre y al menos una regla son obligatorios.', 400);
+  }
+
+  try {
+    return await db.transaction(async (tx) => {
+      const existingPacks = await tx.select().from(packs).where(eq(packs.active, true));
+      if (existingPacks.some((p) => p.packCode.toLowerCase() === input.packCode!.trim().toLowerCase())) {
+        throw new DomainError('Ya existe un pack activo con ese código.', 409);
+      }
+
+      const activeSkus = await tx.select().from(skus).where(eq(skus.active, true));
+      const packId = `pack-${crypto.randomUUID().slice(0, 8)}`;
+
+      const parsedRules: PackRuleRecord[] = input.rules!.map((r) => {
+        if (!Number.isInteger(r.requiredQty) || r.requiredQty <= 0) {
+          throw new DomainError('Cada regla debe tener una cantidad requerida entera mayor a 0.', 400);
+        }
+        if (r.ruleType === 'sku') {
+          const sku = activeSkus.find((s) => s.id === r.skuId);
+          if (!sku) throw new DomainError('Uno de los SKUs específicos seleccionados no existe.', 400);
+          return {
+            id: `rule-${crypto.randomUUID().slice(0, 8)}`,
+            ruleType: 'sku',
+            skuId: sku.id,
+            matchValue: `${sku.brand} ${sku.name} · ${sku.flavor} ${sku.weightGrams}g`,
+            requiredQty: r.requiredQty,
+          };
+        }
+        if (!r.matchValue?.trim()) {
+          throw new DomainError('Debe indicar la marca o categoría para la regla elegible.', 400);
+        }
+        return {
+          id: `rule-${crypto.randomUUID().slice(0, 8)}`,
+          ruleType: r.ruleType,
+          matchValue: r.matchValue.trim(),
+          requiredQty: r.requiredQty,
+        };
+      });
+
+      const createdPack: PackRecord = {
+        id: packId,
+        packCode: input.packCode!.trim().toUpperCase(),
+        name: input.name!.trim(),
+        description: input.description?.trim() || '',
+        salePriceCLP: Math.max(500, Math.round(Number(input.salePriceCLP) || 10000)),
+        active: true,
+        rules: parsedRules,
+        createdAt: new Date().toISOString(),
+      };
+
+      await tx.insert(packs).values({
+        id: createdPack.id,
+        packCode: createdPack.packCode,
+        name: createdPack.name,
+        description: createdPack.description,
+        salePriceCLP: createdPack.salePriceCLP,
+        active: createdPack.active,
+        createdAt: createdPack.createdAt,
+      });
+
+      await tx.insert(packRules).values(
+        parsedRules.map((r) => ({
+          id: r.id,
+          packId: createdPack.id,
+          ruleType: r.ruleType,
+          skuId: r.skuId ?? null,
+          matchValue: r.matchValue,
+          requiredQty: r.requiredQty,
+        }))
+      );
+
+      return toPackView(createdPack, activeSkus);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (createPack):', error);
+    throw new Error('No se pudo crear el pack.', { cause: error });
+  }
+}
+
+export async function updatePack(
+  id: string,
+  input: {
+    name?: string;
+    description?: string;
+    salePriceCLP?: number;
+    active?: boolean;
+    rules?: Array<{ id?: string; ruleType: 'sku' | 'brand' | 'category'; skuId?: string; matchValue?: string; requiredQty: number }>;
+  }
+): Promise<PackView> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [pack] = await tx.select().from(packs).where(eq(packs.id, id)).for('update');
+      if (!pack) throw new DomainError('Pack no encontrado.', 404);
+
+      const activeSkus = await tx.select().from(skus).where(eq(skus.active, true));
+
+      const nextName = input.name?.trim() || pack.name;
+      const nextDesc = typeof input.description === 'string' ? input.description.trim() : pack.description;
+      const nextPrice =
+        typeof input.salePriceCLP === 'number' && input.salePriceCLP >= 500
+          ? Math.round(input.salePriceCLP)
+          : pack.salePriceCLP;
+      const nextActive = typeof input.active === 'boolean' ? input.active : pack.active;
+
+      await tx
+        .update(packs)
+        .set({
+          name: nextName,
+          description: nextDesc,
+          salePriceCLP: nextPrice,
+          active: nextActive,
+        })
+        .where(eq(packs.id, id));
+
+      let finalRules: PackRuleRecord[];
+      if (input.rules) {
+        if (input.rules.length === 0) {
+          throw new DomainError('El pack debe mantener al menos una regla.', 400);
+        }
+        finalRules = input.rules.map((r) => {
+          if (r.ruleType === 'sku') {
+            const sku = activeSkus.find((s) => s.id === r.skuId);
+            if (!sku) throw new DomainError('SKU específico inválido en regla.', 400);
+            return {
+              id: r.id || `rule-${crypto.randomUUID().slice(0, 8)}`,
+              ruleType: 'sku',
+              skuId: sku.id,
+              matchValue: `${sku.brand} ${sku.name} · ${sku.flavor} ${sku.weightGrams}g`,
+              requiredQty: Math.max(1, Math.round(Number(r.requiredQty) || 1)),
+            };
+          }
+          return {
+            id: r.id || `rule-${crypto.randomUUID().slice(0, 8)}`,
+            ruleType: r.ruleType,
+            matchValue: (r.matchValue || '').trim(),
+            requiredQty: Math.max(1, Math.round(Number(r.requiredQty) || 1)),
+          };
+        });
+
+        await tx.delete(packRules).where(eq(packRules.packId, id));
+        await tx.insert(packRules).values(
+          finalRules.map((r) => ({
+            id: r.id,
+            packId: id,
+            ruleType: r.ruleType,
+            skuId: r.skuId ?? null,
+            matchValue: r.matchValue,
+            requiredQty: r.requiredQty,
+          }))
+        );
+      } else {
+        const existingRules = await tx.select().from(packRules).where(eq(packRules.packId, id));
+        finalRules = existingRules.map((r) => ({
+          id: r.id,
+          ruleType: r.ruleType as 'sku' | 'brand' | 'category',
+          skuId: r.skuId ?? undefined,
+          matchValue: r.matchValue,
+          requiredQty: r.requiredQty,
+        }));
+      }
+
+      return toPackView(
+        {
+          id: pack.id,
+          packCode: pack.packCode,
+          name: nextName,
+          description: nextDesc,
+          salePriceCLP: nextPrice,
+          active: nextActive,
+          rules: finalRules,
+          createdAt: pack.createdAt,
+        },
+        activeSkus
+      );
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (updatePack):', error);
+    throw new Error('No se pudo actualizar el pack.', { cause: error });
+  }
+}
+
+export async function deletePack(id: string): Promise<void> {
+  await ensureDatabaseSeeded();
+  try {
+    await db.transaction(async (tx) => {
+      const [pack] = await tx.select().from(packs).where(eq(packs.id, id)).for('update');
+      if (!pack) throw new DomainError('Pack no encontrado.', 404);
+
+      const allOrders = await tx.select({ items: orders.items }).from(orders);
+      const referencedInOrders = allOrders.some((o) => o.items.some((it) => it.packId === id));
+
+      if (referencedInOrders) {
+        await tx.update(packs).set({ active: false }).where(eq(packs.id, id));
+      } else {
+        await tx.delete(packs).where(eq(packs.id, id));
+      }
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (deletePack):', error);
+    throw new Error('No se pudo eliminar el pack.', { cause: error });
+  }
+}
+
+function mapOrderRow(row: typeof orders.$inferSelect): OrderRecord {
+  return {
+    id: row.id,
+    orderNumber: row.orderNumber,
+    channel: row.channel as OrderChannel,
+    customerName: row.customerName,
+    customerPhone: row.customerPhone,
+    shippingRegion: row.shippingRegion,
+    shippingAddress: row.shippingAddress,
+    shippingCostCLP: row.shippingCostCLP,
+    discountCLP: row.discountCLP,
+    status: row.status as OrderRecord['status'],
+    totalCLP: row.totalCLP,
+    paymentProofRef: row.paymentProofRef,
+    notes: row.notes,
+    pickedLines: row.pickedLines || {},
+    reservedUntil: row.reservedUntil ?? undefined,
+    paidAt: row.paidAt ?? undefined,
+    dispatchedAt: row.dispatchedAt ?? undefined,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    items: row.items,
+    skuAllocations: row.skuAllocations,
+  };
+}
+
+export async function releaseExpiredReservations(): Promise<number> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      const pendingOrders = await tx
+        .select()
+        .from(orders)
+        .where(eq(orders.status, 'pendiente_pago'))
+        .for('update');
+
+      const expired = pendingOrders.filter(
+        (o) => o.reservedUntil && new Date(o.reservedUntil).getTime() <= nowMs
+      );
+      if (expired.length === 0) return 0;
+
+      const allSkuRows = await tx.select().from(skus).for('update');
+      const skuMap = new Map(allSkuRows.map((s) => [s.id, s]));
+
+      for (const ord of expired) {
+        for (const alloc of ord.skuAllocations) {
+          const sku = skuMap.get(alloc.skuId);
+          if (!sku) continue;
+          const nextReserved = Math.max(0, sku.stockReservadoOnline - alloc.qty);
+          sku.stockReservadoOnline = nextReserved;
+          await tx
+            .update(skus)
+            .set({ stockReservadoOnline: nextReserved, updatedAt: nowIso })
+            .where(eq(skus.id, sku.id));
+
+          await tx.insert(stockMovements).values({
+            id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+            skuId: sku.id,
+            skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+            movementType: 'online_release',
+            deltaFisico: 0,
+            deltaOnline: -alloc.qty,
+            deltaFeria: 0,
+            referenceId: ord.id,
+            actorEmail: 'worker@melivilu.cl',
+            note: `Reserva expirada automáticamente (${ord.orderNumber})`,
+            createdAt: nowIso,
+          });
+        }
+
+        const nextNotes = ord.notes
+          ? `${ord.notes} · Expirada automáticamente`
+          : 'Expirada automáticamente';
+        await tx
+          .update(orders)
+          .set({ status: 'cancelado', notes: nextNotes, updatedAt: nowIso })
+          .where(eq(orders.id, ord.id));
+      }
+
+      return expired.length;
+    });
+  } catch (error) {
+    console.error('Database releaseExpiredReservations failed:', error);
+    return 0;
+  }
+}
+
+export async function listOrders(): Promise<OrderRecord[]> {
+  await ensureDatabaseSeeded();
+  await releaseExpiredReservations();
+  try {
+    const rows = await db.select().from(orders).orderBy(desc(orders.createdAt));
+    return rows.map(mapOrderRow);
+  } catch (error) {
+    console.error('Database query failed (listOrders):', error);
+    throw new Error('No se pudieron cargar los pedidos.', { cause: error });
+  }
+}
+
+export async function createOrder(input: CreateOrderInput, actorEmail = ''): Promise<OrderRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const lockedSkus = await tx.select().from(skus).where(eq(skus.active, true)).for('update');
+      const packRows = await tx.select().from(packs).where(eq(packs.active, true));
+      const ruleRows =
+        packRows.length > 0
+          ? await tx
+              .select()
+              .from(packRules)
+              .where(
+                inArray(
+                  packRules.packId,
+                  packRows.map((p) => p.id)
+                )
+              )
+          : [];
+
+      const rulesByPack = new Map<string, PackRuleRecord[]>();
+      for (const r of ruleRows) {
+        const arr = rulesByPack.get(r.packId) || [];
+        arr.push({
+          id: r.id,
+          ruleType: r.ruleType as 'sku' | 'brand' | 'category',
+          skuId: r.skuId ?? undefined,
+          matchValue: r.matchValue,
+          requiredQty: r.requiredQty,
+        });
+        rulesByPack.set(r.packId, arr);
+      }
+
+      const activePacks: PackRecord[] = packRows.map((p) => ({
+        ...p,
+        rules: rulesByPack.get(p.id) || [],
+      }));
+
+      const [settingsRow] = await tx.select().from(systemSettings).where(eq(systemSettings.id, 1));
+      const existingOrders = await tx.select({ id: orders.id }).from(orders);
+
+      const { order, skuDemand, movements } = computeOrderReservationPlan({
+        allSkus: lockedSkus,
+        allPacks: activePacks,
+        input,
+        defaultReserveMinutes: settingsRow?.reserveExpirationMinutes ?? 30,
+        nextSequenceNumber: existingOrders.length + 101,
+      });
+
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+      for (const [skuId, qty] of skuDemand.entries()) {
+        const sku = skuMap.get(skuId)!;
+        await tx
+          .update(skus)
+          .set({
+            stockReservadoOnline: sku.stockReservadoOnline + qty,
+            updatedAt: order.createdAt,
+          })
+          .where(eq(skus.id, skuId));
+      }
+
+      await tx.insert(orders).values({
+        id: order.id,
+        orderNumber: order.orderNumber,
+        channel: order.channel,
+        customerName: order.customerName,
+        customerPhone: order.customerPhone,
+        shippingRegion: order.shippingRegion,
+        shippingAddress: order.shippingAddress,
+        shippingCostCLP: order.shippingCostCLP,
+        discountCLP: order.discountCLP,
+        status: order.status,
+        totalCLP: order.totalCLP,
+        paymentProofRef: order.paymentProofRef,
+        notes: order.notes,
+        pickedLines: order.pickedLines,
+        items: order.items,
+        skuAllocations: order.skuAllocations,
+        reservedUntil: order.reservedUntil ?? null,
+        paidAt: null,
+        dispatchedAt: null,
+        createdAt: order.createdAt,
+        updatedAt: order.updatedAt,
+      });
+
+      if (movements.length > 0) {
+        await tx.insert(stockMovements).values(
+          movements.map((m) => ({
+            ...m,
+            actorEmail,
+          }))
+        );
+      }
+
+      return order;
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (createOrder):', error);
+    throw new Error('No se pudo crear la reserva del pedido.', { cause: error });
+  }
+}
+
+export async function updateOrderPicking(
+  orderId: string,
+  pickedLines: Record<string, boolean>
+): Promise<OrderRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [ord] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
+      if (!ord) throw new DomainError('Pedido no encontrado.', 404);
+      const cleanPicked: Record<string, boolean> = {};
+      for (const [k, v] of Object.entries(pickedLines || {})) {
+        if (typeof v === 'boolean' && v) cleanPicked[k] = true;
+      }
+      const [updated] = await tx
+        .update(orders)
+        .set({ pickedLines: cleanPicked, updatedAt: new Date().toISOString() })
+        .where(eq(orders.id, orderId))
+        .returning();
+      return mapOrderRow(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (updateOrderPicking):', error);
+    throw new Error('No se pudo guardar el avance de armado.', { cause: error });
+  }
+}
+
+export async function confirmOrderPayment(
+  orderId: string,
+  paymentProofRef?: string,
+  actorEmail = ''
+): Promise<OrderRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [ord] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
+      if (!ord) throw new DomainError('Pedido no encontrado.', 404);
+      if (ord.status !== 'pendiente_pago') {
+        throw new DomainError(`El pedido está en estado ${ord.status}.`, 409);
+      }
+
+      const skuIds = ord.skuAllocations.map((a) => a.skuId);
+      const lockedSkus =
+        skuIds.length > 0
+          ? await tx.select().from(skus).where(inArray(skus.id, skuIds)).for('update')
+          : [];
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+
+      const now = new Date().toISOString();
+      for (const alloc of ord.skuAllocations) {
+        const sku = skuMap.get(alloc.skuId);
+        if (!sku) throw new DomainError('SKU del pedido no encontrado.', 404);
+        await tx
+          .update(skus)
+          .set({
+            stockFisico: sku.stockFisico - alloc.qty,
+            stockReservadoOnline: Math.max(0, sku.stockReservadoOnline - alloc.qty),
+            updatedAt: now,
+          })
+          .where(eq(skus.id, sku.id));
+
+        await tx.insert(stockMovements).values({
+          id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+          skuId: sku.id,
+          skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+          movementType: 'online_confirm',
+          deltaFisico: -alloc.qty,
+          deltaOnline: -alloc.qty,
+          deltaFeria: 0,
+          referenceId: ord.id,
+          actorEmail,
+          note: `Pago confirmado ${ord.orderNumber}`,
+          createdAt: now,
+        });
+      }
+
+      const [updated] = await tx
+        .update(orders)
+        .set({
+          status: 'pagado',
+          paymentProofRef: paymentProofRef?.trim() || ord.paymentProofRef,
+          paidAt: now,
+          updatedAt: now,
+        })
+        .where(eq(orders.id, orderId))
+        .returning();
+
+      return mapOrderRow(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (confirmOrderPayment):', error);
+    throw new Error('No se pudo confirmar el pago.', { cause: error });
+  }
+}
+
+export async function dispatchOrder(orderId: string, notes?: string): Promise<OrderRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [ord] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
+      if (!ord) throw new DomainError('Pedido no encontrado.', 404);
+      if (ord.status !== 'pagado') {
+        throw new DomainError('Solo pedidos pagados pueden marcarse como despachados.', 409);
+      }
+
+      const now = new Date().toISOString();
+      const [updated] = await tx
+        .update(orders)
+        .set({
+          status: 'despachado',
+          dispatchedAt: now,
+          updatedAt: now,
+          notes: notes?.trim() || ord.notes,
+        })
+        .where(eq(orders.id, orderId))
+        .returning();
+
+      return mapOrderRow(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (dispatchOrder):', error);
+    throw new Error('No se pudo marcar el pedido como despachado.', { cause: error });
+  }
+}
+
+export async function cancelOrder(orderId: string, actorEmail = ''): Promise<OrderRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [ord] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
+      if (!ord) throw new DomainError('Pedido no encontrado.', 404);
+      if (ord.status === 'despachado' || ord.status === 'cancelado') {
+        throw new DomainError(`No se puede cancelar un pedido en estado ${ord.status}.`, 409);
+      }
+
+      const skuIds = ord.skuAllocations.map((a) => a.skuId);
+      const lockedSkus =
+        skuIds.length > 0
+          ? await tx.select().from(skus).where(inArray(skus.id, skuIds)).for('update')
+          : [];
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+
+      const now = new Date().toISOString();
+      for (const alloc of ord.skuAllocations) {
+        const sku = skuMap.get(alloc.skuId);
+        if (!sku) continue;
+        if (ord.status === 'pendiente_pago') {
+          await tx
+            .update(skus)
+            .set({
+              stockReservadoOnline: Math.max(0, sku.stockReservadoOnline - alloc.qty),
+              updatedAt: now,
+            })
+            .where(eq(skus.id, sku.id));
+          await tx.insert(stockMovements).values({
+            id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+            skuId: sku.id,
+            skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+            movementType: 'online_release',
+            deltaFisico: 0,
+            deltaOnline: -alloc.qty,
+            deltaFeria: 0,
+            referenceId: ord.id,
+            actorEmail,
+            note: `Reserva liberada por cancelación ${ord.orderNumber}`,
+            createdAt: now,
+          });
+        } else if (ord.status === 'pagado') {
+          await tx
+            .update(skus)
+            .set({
+              stockFisico: sku.stockFisico + alloc.qty,
+              updatedAt: now,
+            })
+            .where(eq(skus.id, sku.id));
+          await tx.insert(stockMovements).values({
+            id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+            skuId: sku.id,
+            skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+            movementType: 'restock',
+            deltaFisico: alloc.qty,
+            deltaOnline: 0,
+            deltaFeria: 0,
+            referenceId: ord.id,
+            actorEmail,
+            note: `Reintegro por anulación de pedido pagado ${ord.orderNumber}`,
+            createdAt: now,
+          });
+        }
+      }
+
+      const [updated] = await tx
+        .update(orders)
+        .set({ status: 'cancelado', updatedAt: now })
+        .where(eq(orders.id, orderId))
+        .returning();
+
+      return mapOrderRow(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (cancelOrder):', error);
+    throw new Error('No se pudo cancelar el pedido.', { cause: error });
+  }
+}
+
+export async function attachOrderPaymentProof(
+  orderId: string,
+  paymentProofRef: string,
+  note?: string
+): Promise<OrderRecord> {
+  await ensureDatabaseSeeded();
+  if (!paymentProofRef?.trim()) {
+    throw new DomainError('paymentProofRef es requerido', 400);
+  }
+  try {
+    return await db.transaction(async (tx) => {
+      const [ord] = await tx.select().from(orders).where(eq(orders.id, orderId)).for('update');
+      if (!ord) throw new DomainError('Pedido no encontrado.', 404);
+      const [updated] = await tx
+        .update(orders)
+        .set({
+          paymentProofRef: paymentProofRef.trim(),
+          notes: note?.trim() || ord.notes,
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(orders.id, orderId))
+        .returning();
+      return mapOrderRow(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (attachOrderPaymentProof):', error);
+    throw new Error('No se pudo registrar el comprobante.', { cause: error });
+  }
+}
+
+export async function listFeriaSessions(): Promise<FeriaSessionRecord[]> {
+  await ensureDatabaseSeeded();
+  try {
+    const rows = await db.select().from(feriaSessions).orderBy(desc(feriaSessions.openedAt));
+    return rows.map((s) => ({
+      id: s.id,
+      location: s.location,
+      sessionDate: s.sessionDate,
+      status: s.status as 'abierta' | 'cerrada',
+      openedBy: s.openedBy,
+      closedBy: s.closedBy ?? undefined,
+      estimatedRevenueCLP: s.estimatedRevenueCLP,
+      notes: s.notes,
+      openedAt: s.openedAt,
+      closedAt: s.closedAt ?? undefined,
+      items: s.items,
+    }));
+  } catch (error) {
+    console.error('Database query failed (listFeriaSessions):', error);
+    throw new Error('No se pudieron cargar las jornadas de feria.', { cause: error });
+  }
+}
+
+export async function openFeriaSession(input: {
+  location?: string;
+  notes?: string;
+  items?: Array<{ skuId: string; loadedQty: number }>;
+  openedBy: string;
+  actorEmail: string;
+}): Promise<FeriaSessionRecord> {
+  await ensureDatabaseSeeded();
+  if (!input.items || input.items.length === 0) {
+    throw new DomainError('Debes cargar al menos un producto para abrir la feria.', 400);
+  }
+
+  try {
+    return await db.transaction(async (tx) => {
+      const openExisting = await tx
+        .select()
+        .from(feriaSessions)
+        .where(eq(feriaSessions.status, 'abierta'))
+        .for('update');
+      if (openExisting.length > 0) {
+        throw new DomainError(
+          `Ya existe una jornada abierta (${openExisting[0].location}). Ciérrala antes de abrir otra.`,
+          409
+        );
+      }
+
+      const skuIds = input.items!.map((i) => i.skuId);
+      const lockedSkus = await tx.select().from(skus).where(inArray(skus.id, skuIds)).for('update');
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+
+      const cleanLocation = input.location?.trim() || 'Feria Libre Colina (Domingo)';
+      const now = new Date().toISOString();
+      const sessionId = `feria-${crypto.randomUUID().slice(0, 8)}`;
+
+      const feriaItems = input.items!.map((it) => {
+        if (!Number.isInteger(it.loadedQty) || it.loadedQty <= 0) {
+          throw new DomainError('Las cantidades cargadas deben ser enteros mayores a 0.', 400);
+        }
+        const sku = skuMap.get(it.skuId);
+        if (!sku || !sku.active) throw new DomainError('SKU no encontrado.', 404);
+        const disponible = sku.stockFisico - sku.stockReservadoOnline - sku.stockEnFeria;
+        if (disponible < it.loadedQty) {
+          throw new DomainError(
+            `Stock insuficiente para ${sku.brand} ${sku.name} (${sku.flavor}): disponible ${disponible}, cargado ${it.loadedQty}.`,
+            409
+          );
+        }
+        sku.stockEnFeria += it.loadedQty;
+
+        return {
+          skuId: sku.id,
+          skuCode: sku.skuCode,
+          brand: sku.brand,
+          name: sku.name,
+          flavor: sku.flavor,
+          weightGrams: sku.weightGrams,
+          loadedQty: it.loadedQty,
+          leftoverQty: null,
+          soldQty: null,
+          unitCostCLP: sku.unitCostCLP,
+          unitPriceCLP: sku.salePriceCLP,
+        };
+      });
+
+      for (const item of feriaItems) {
+        const sku = skuMap.get(item.skuId)!;
+        await tx
+          .update(skus)
+          .set({ stockEnFeria: sku.stockEnFeria, updatedAt: now })
+          .where(eq(skus.id, sku.id));
+        await tx.insert(stockMovements).values({
+          id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+          skuId: sku.id,
+          skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+          movementType: 'feria_load',
+          deltaFisico: 0,
+          deltaOnline: 0,
+          deltaFeria: item.loadedQty,
+          referenceId: sessionId,
+          actorEmail: input.actorEmail,
+          note: `Carga a ${cleanLocation}`,
+          createdAt: now,
+        });
+      }
+
+      const newSession: FeriaSessionRecord = {
+        id: sessionId,
+        location: cleanLocation,
+        sessionDate: now.slice(0, 10),
+        status: 'abierta',
+        openedBy: input.openedBy,
+        estimatedRevenueCLP: 0,
+        notes: input.notes?.trim() || '',
+        openedAt: now,
+        items: feriaItems,
+      };
+
+      await tx.insert(feriaSessions).values({
+        id: newSession.id,
+        location: newSession.location,
+        sessionDate: newSession.sessionDate,
+        status: newSession.status,
+        openedBy: newSession.openedBy,
+        closedBy: null,
+        estimatedRevenueCLP: 0,
+        notes: newSession.notes,
+        openedAt: newSession.openedAt,
+        closedAt: null,
+        items: newSession.items,
+      });
+
+      return newSession;
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (openFeriaSession):', error);
+    throw new Error('No se pudo abrir la jornada de feria.', { cause: error });
+  }
+}
+
+export async function closeFeriaSession(input: {
+  sessionId: string;
+  notes?: string;
+  items: Array<{ skuId: string; leftoverQty: number }>;
+  closedBy: string;
+  actorEmail: string;
+}): Promise<FeriaSessionRecord> {
+  await ensureDatabaseSeeded();
+  const leftoverMap = new Map<string, number>();
+  for (const it of input.items ?? []) {
+    if (!Number.isInteger(it.leftoverQty) || it.leftoverQty < 0) {
+      throw new DomainError('El sobrante debe ser un número entero mayor o igual a 0.', 400);
+    }
+    leftoverMap.set(it.skuId, it.leftoverQty);
+  }
+
+  try {
+    return await db.transaction(async (tx) => {
+      const [sess] = await tx
+        .select()
+        .from(feriaSessions)
+        .where(eq(feriaSessions.id, input.sessionId))
+        .for('update');
+      if (!sess) throw new DomainError('Jornada de feria no encontrada.', 404);
+      if (sess.status !== 'abierta') throw new DomainError('Esta jornada ya fue cerrada.', 409);
+
+      const skuIds = sess.items.map((i) => i.skuId);
+      const lockedSkus =
+        skuIds.length > 0
+          ? await tx.select().from(skus).where(inArray(skus.id, skuIds)).for('update')
+          : [];
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+
+      const now = new Date().toISOString();
+      let estimatedRevenue = 0;
+
+      const updatedItems = sess.items.map((item) => {
+        const leftover = leftoverMap.get(item.skuId) ?? 0;
+        if (leftover > item.loadedQty) {
+          throw new DomainError(
+            `El sobrante de ${item.brand} ${item.name} (${leftover}) no puede superar lo cargado (${item.loadedQty}).`,
+            409
+          );
+        }
+        const sold = item.loadedQty - leftover;
+        estimatedRevenue += sold * item.unitPriceCLP;
+        return {
+          ...item,
+          leftoverQty: leftover,
+          soldQty: sold,
+        };
+      });
+
+      for (const item of updatedItems) {
+        const sku = skuMap.get(item.skuId);
+        if (!sku) continue;
+        const sold = item.soldQty ?? 0;
+        const leftover = item.leftoverQty ?? 0;
+
+        await tx
+          .update(skus)
+          .set({
+            stockFisico: Math.max(0, sku.stockFisico - sold),
+            stockEnFeria: Math.max(0, sku.stockEnFeria - item.loadedQty),
+            updatedAt: now,
+          })
+          .where(eq(skus.id, sku.id));
+
+        if (sold > 0) {
+          await tx.insert(stockMovements).values({
+            id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+            skuId: sku.id,
+            skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+            movementType: 'feria_sale',
+            deltaFisico: -sold,
+            deltaOnline: 0,
+            deltaFeria: -sold,
+            referenceId: sess.id,
+            actorEmail: input.actorEmail,
+            note: `Venta ${sess.location} (cargó ${item.loadedQty}, sobró ${leftover})`,
+            createdAt: now,
+          });
+        }
+        if (leftover > 0) {
+          await tx.insert(stockMovements).values({
+            id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+            skuId: sku.id,
+            skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+            movementType: 'feria_return',
+            deltaFisico: 0,
+            deltaOnline: 0,
+            deltaFeria: -leftover,
+            referenceId: sess.id,
+            actorEmail: input.actorEmail,
+            note: `Reintegro sobrante ${sess.location} a disponible online`,
+            createdAt: now,
+          });
+        }
+      }
+
+      const [closed] = await tx
+        .update(feriaSessions)
+        .set({
+          status: 'cerrada',
+          closedBy: input.closedBy,
+          estimatedRevenueCLP: estimatedRevenue,
+          closedAt: now,
+          notes: input.notes?.trim() || sess.notes,
+          items: updatedItems,
+        })
+        .where(eq(feriaSessions.id, sess.id))
+        .returning();
+
+      return {
+        id: closed.id,
+        location: closed.location,
+        sessionDate: closed.sessionDate,
+        status: 'cerrada',
+        openedBy: closed.openedBy,
+        closedBy: closed.closedBy ?? undefined,
+        estimatedRevenueCLP: closed.estimatedRevenueCLP,
+        notes: closed.notes,
+        openedAt: closed.openedAt,
+        closedAt: closed.closedAt ?? undefined,
+        items: closed.items,
+      };
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (closeFeriaSession):', error);
+    throw new Error('No se pudo cerrar la jornada de feria.', { cause: error });
+  }
+}
+
+export async function listMovements(limit = 150): Promise<StockMovementRecord[]> {
+  await ensureDatabaseSeeded();
+  try {
+    const rows = await db
+      .select()
+      .from(stockMovements)
+      .orderBy(desc(stockMovements.createdAt))
+      .limit(Math.min(500, Math.max(10, limit)));
+    return rows.map((m) => ({
+      id: m.id,
+      skuId: m.skuId,
+      skuName: m.skuName,
+      movementType: m.movementType as StockMovementRecord['movementType'],
+      deltaFisico: m.deltaFisico,
+      deltaOnline: m.deltaOnline,
+      deltaFeria: m.deltaFeria,
+      referenceId: m.referenceId ?? undefined,
+      actorEmail: m.actorEmail,
+      note: m.note,
+      createdAt: m.createdAt,
+    }));
+  } catch (error) {
+    console.error('Database query failed (listMovements):', error);
+    throw new Error('No se pudo cargar el historial Kardex.', { cause: error });
+  }
+}
+
+export async function resetDemoDataForProduction(
+  mode: 'clear_activity' | 'wipe_all',
+  zeroStock: boolean
+): Promise<void> {
+  await ensureDatabaseSeeded();
+  try {
+    await db.transaction(async (tx) => {
+      await tx.delete(stockMovements);
+      await tx.delete(orders);
+      await tx.delete(feriaSessions);
+
+      if (mode === 'wipe_all') {
+        await tx.delete(packRules);
+        await tx.delete(packs);
+        await tx.delete(skus);
+      } else {
+        await tx.update(skus).set({
+          stockReservadoOnline: 0,
+          stockEnFeria: 0,
+          ...(zeroStock ? { stockFisico: 0 } : {}),
+          updatedAt: new Date().toISOString(),
+        });
+      }
+
+      await tx
+        .update(systemSettings)
+        .set({ seeded: true, updatedAt: new Date() })
+        .where(eq(systemSettings.id, 1));
+    });
+  } catch (error) {
+    console.error('Database mutation failed (resetDemoDataForProduction):', error);
+    throw new Error('No se pudo reiniciar la bodega para producción.', { cause: error });
+  }
+}
+
+export async function getDashboardMetrics(params: { range: string; from: string; to: string }) {
+  await ensureDatabaseSeeded();
+  await releaseExpiredReservations();
+
+  try {
+    const [skuRows, orderRows, feriaRows, settings] = await Promise.all([
+      db.select().from(skus).where(eq(skus.active, true)),
+      db.select().from(orders),
+      db.select().from(feriaSessions),
+      getSettings(),
+    ]);
+
+    const now = new Date();
+    let fromMs = now.getTime() - 30 * 86400 * 1000;
+    let toMs = now.getTime() + 86400 * 1000;
+
+    if (params.range === 'week') {
+      fromMs = now.getTime() - 7 * 86400 * 1000;
+    } else if (params.range === 'custom' && params.from && params.to) {
+      const f = new Date(`${params.from}T00:00:00`).getTime();
+      const t = new Date(`${params.to}T23:59:59`).getTime();
+      if (!Number.isNaN(f) && !Number.isNaN(t)) {
+        fromMs = f;
+        toMs = t;
+      }
+    }
+
+    const activeSkus = skuRows.map(toSKUView);
+    const skuMap = new Map(activeSkus.map((s) => [s.id, s]));
+
+    let capitalCostCLP = 0;
+    let potentialRetailCLP = 0;
+    const brandAgg = new Map<
+      string,
+      { brand: string; totalUnits: number; costCapitalCLP: number; retailValueCLP: number }
+    >();
+
+    for (const s of activeSkus) {
+      const costVal = s.stockFisico * s.unitCostCLP;
+      const retailVal = s.stockFisico * s.salePriceCLP;
+      capitalCostCLP += costVal;
+      potentialRetailCLP += retailVal;
+
+      const cur = brandAgg.get(s.brand) || {
+        brand: s.brand,
+        totalUnits: 0,
+        costCapitalCLP: 0,
+        retailValueCLP: 0,
+      };
+      cur.totalUnits += s.stockFisico;
+      cur.costCapitalCLP += costVal;
+      cur.retailValueCLP += retailVal;
+      brandAgg.set(s.brand, cur);
+    }
+
+    const projectedGrossProfitCLP = potentialRetailCLP - capitalCostCLP;
+    const projectedMarginPct =
+      potentialRetailCLP > 0 ? (projectedGrossProfitCLP * 100) / potentialRetailCLP : 0;
+
+    const byBrand = Array.from(brandAgg.values())
+      .map((b) => ({
+        ...b,
+        shareOfCapitalPct: capitalCostCLP > 0 ? (b.costCapitalCLP * 100) / capitalCostCLP : 0,
+      }))
+      .sort((a, b) => b.costCapitalCLP - a.costCapitalCLP);
+
+    const bySKU = activeSkus
+      .map((s) => ({
+        id: s.id,
+        skuCode: s.skuCode,
+        brand: s.brand,
+        name: s.name,
+        flavor: s.flavor,
+        weightGrams: s.weightGrams,
+        stockFisico: s.stockFisico,
+        stockDisponible: s.stockDisponible,
+        unitCostCLP: s.unitCostCLP,
+        salePriceCLP: s.salePriceCLP,
+        capitalCostCLP: s.stockFisico * s.unitCostCLP,
+        retailValueCLP: s.stockFisico * s.salePriceCLP,
+        marginPct: s.salePriceCLP > 0 ? ((s.salePriceCLP - s.unitCostCLP) * 100) / s.salePriceCLP : 0,
+      }))
+      .sort((a, b) => b.capitalCostCLP - a.capitalCostCLP);
+
+    const productSales = new Map<
+      string,
+      { skuId: string; label: string; onlineUnits: number; feriaUnits: number; totalUnits: number; revenueCLP: number }
+    >();
+    const addSale = (skuId: string, units: number, revenue: number, isOnline: boolean) => {
+      const sku = skuMap.get(skuId);
+      if (!sku) return;
+      const cur = productSales.get(skuId) || {
+        skuId,
+        label: `${sku.brand} · ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+        onlineUnits: 0,
+        feriaUnits: 0,
+        totalUnits: 0,
+        revenueCLP: 0,
+      };
+      if (isOnline) cur.onlineUnits += units;
+      else cur.feriaUnits += units;
+      cur.totalUnits += units;
+      cur.revenueCLP += revenue;
+      productSales.set(skuId, cur);
+    };
+
+    let onlineRevenueCLP = 0;
+    let onlineCOGSCLP = 0;
+    let onlineOrderCount = 0;
+
+    for (const o of orderRows) {
+      if (o.status !== 'pagado' && o.status !== 'despachado') continue;
+      const ts = new Date(o.paidAt || o.createdAt).getTime();
+      if (ts < fromMs || ts > toMs) continue;
+      onlineOrderCount += 1;
+      const productRevenue = Math.max(0, o.totalCLP - (o.shippingCostCLP || 0));
+      onlineRevenueCLP += productRevenue;
+
+      let orderUnits = 0;
+      for (const alloc of o.skuAllocations) {
+        const unitCost = alloc.unitCostCLP || skuMap.get(alloc.skuId)?.unitCostCLP || 0;
+        onlineCOGSCLP += alloc.qty * unitCost;
+        orderUnits += alloc.qty;
+      }
+      for (const alloc of o.skuAllocations) {
+        const approxRev = orderUnits > 0 ? Math.round((productRevenue * alloc.qty) / orderUnits) : 0;
+        addSale(alloc.skuId, alloc.qty, approxRev, true);
+      }
+    }
+
+    let feriaRevenueCLP = 0;
+    let feriaCOGSCLP = 0;
+    let feriaSessionCount = 0;
+
+    for (const sess of feriaRows) {
+      if (sess.status !== 'cerrada') continue;
+      const ts = new Date(sess.openedAt).getTime();
+      if (ts < fromMs || ts > toMs) continue;
+      feriaSessionCount += 1;
+      feriaRevenueCLP += sess.estimatedRevenueCLP;
+
+      for (const item of sess.items) {
+        const sold = item.soldQty ?? 0;
+        const unitCost = item.unitCostCLP || skuMap.get(item.skuId)?.unitCostCLP || 0;
+        feriaCOGSCLP += sold * unitCost;
+        if (sold > 0) {
+          addSale(item.skuId, sold, sold * item.unitPriceCLP, false);
+        }
+      }
+    }
+
+    const salesRanking = Array.from(productSales.values()).sort((a, b) => b.totalUnits - a.totalUnits);
+    const lowRotationSKUs = activeSkus
+      .filter((s) => (productSales.get(s.id)?.totalUnits ?? 0) === 0 && s.stockFisico > 0)
+      .map((s) => ({
+        id: s.id,
+        label: `${s.brand} · ${s.name} (${s.flavor} ${s.weightGrams}g)`,
+        stockFisico: s.stockFisico,
+        capitalCostCLP: s.stockFisico * s.unitCostCLP,
+      }))
+      .sort((a, b) => b.capitalCostCLP - a.capitalCostCLP);
+
+    const globalMin = settings.globalMinStockThreshold ?? 25;
+    const alertDays = settings.expirationAlertDays ?? 30;
+
+    const criticalStockAlerts = activeSkus
+      .filter((s) => {
+        const threshold = s.minStock > 0 ? s.minStock : globalMin;
+        return s.stockDisponible <= threshold;
+      })
+      .map((s) => ({
+        id: s.id,
+        skuCode: s.skuCode,
+        label: `${s.brand} · ${s.name} (${s.flavor} ${s.weightGrams}g)`,
+        stockDisponible: s.stockDisponible,
+        threshold: s.minStock > 0 ? s.minStock : globalMin,
+        restockCost12CLP: 12 * s.unitCostCLP,
+      }));
+
+    const todayStart = new Date();
+    todayStart.setHours(0, 0, 0, 0);
+    const expiringAlerts = activeSkus
+      .map((s) => {
+        const expMs = new Date(`${s.expiresAt}T00:00:00`).getTime();
+        const daysLeft = Math.round((expMs - todayStart.getTime()) / 86400000);
+        return { s, daysLeft };
+      })
+      .filter(({ daysLeft }) => !Number.isNaN(daysLeft) && daysLeft <= alertDays)
+      .sort((a, b) => a.daysLeft - b.daysLeft)
+      .map(({ s, daysLeft }) => ({
+        id: s.id,
+        skuCode: s.skuCode,
+        label: `${s.brand} · ${s.name} (${s.flavor} ${s.weightGrams}g)`,
+        expiresAt: s.expiresAt,
+        daysLeft,
+        stockFisico: s.stockFisico,
+        capitalAtRiskCLP: s.stockFisico * s.unitCostCLP,
+      }));
+
+    return {
+      capitalCostCLP,
+      potentialRetailCLP,
+      projectedGrossProfitCLP,
+      projectedMarginPct,
+      byBrand,
+      bySKU,
+      onlineChannel: {
+        revenueCLP: onlineRevenueCLP,
+        cogsCLP: onlineCOGSCLP,
+        netMarginCLP: onlineRevenueCLP - onlineCOGSCLP,
+        marginPct: onlineRevenueCLP > 0 ? ((onlineRevenueCLP - onlineCOGSCLP) * 100) / onlineRevenueCLP : 0,
+        count: onlineOrderCount,
+      },
+      feriaChannel: {
+        revenueCLP: feriaRevenueCLP,
+        cogsCLP: feriaCOGSCLP,
+        netMarginCLP: feriaRevenueCLP - feriaCOGSCLP,
+        marginPct: feriaRevenueCLP > 0 ? ((feriaRevenueCLP - feriaCOGSCLP) * 100) / feriaRevenueCLP : 0,
+        count: feriaSessionCount,
+      },
+      topSelling: salesRanking.slice(0, 6),
+      lowRotationSKUs,
+      criticalStockAlerts,
+      expiringAlerts,
+    };
+  } catch (error) {
+    console.error('Database query failed (getDashboardMetrics):', error);
+    throw new Error('No se pudieron calcular las métricas.', { cause: error });
+  }
+}
