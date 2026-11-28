@@ -1,35 +1,61 @@
-# 📦 Inventario Web — La Bodeguita de la Melivilu
+# 📦 La Bodeguita de la Melivilu — Sistema de Inventario y Ventas (Online + Feria Colina)
 
-Aplicación web para el control de inventario, productos y registro de ventas de **La Bodeguita de la Melivilu**, diseñada para centralizar el stock en tiempo real tanto para venta presencial en feria libre como para pedidos online.
+Aplicación web integral para la gestión de inventario, control de rentabilidad y operación de ventas multicanal de **La Bodeguita de la Melivilu**. Centraliza el stock unificado en tiempo real para evitar quiebres o sobreventas entre la venta presencial en **Feria Colina** y los **Pedidos Online**.
 
-## 🚀 Funcionalidades principales
-- **Gestión de catálogo:** Creación, edición y actualización de productos (snacks saludables, alfajores, accesorios, entre otros).
-- **Control de stock unificado:** Seguimiento en tiempo real de unidades disponibles para evitar quiebres de stock entre canales de venta.
-- **Registro de movimientos y ventas:** Descuento automático de inventario y trazabilidad básica de operaciones.
-- **Acceso multi-dispositivo:** Interfaz responsiva pensada para operar tanto desde escritorio como desde dispositivos móviles en terreno.
+---
+
+## ✨ Módulos y Funcionalidades
+
+* **📊 Capital y Rentabilidad:** Panel de métricas financieras para visualizar capital invertido, ingresos, márgenes por producto/canal y desempeño general del negocio.
+* **📦 Inventario y Kardex:** Control centralizado de catálogo (snacks saludables como Mizo, Tika, Underfive, alfajores Nutriza y accesorios), trazabilidad de entradas/salidas y control de vencimientos.
+* **🛒 Pedidos Online:** Gestión de órdenes recibidas por canales digitales, control de estados de pedido (reservas pendientes de pago, preparación/picking y despacho) con descuento automático de stock.
+* **🎁 Packs Armables:** Configuración de packs promocionales y personalizables combinando SKUs fijos (sabor y gramaje exactos) o cuotas flexibles por marca y categoría.
+* **🏪 Feria Colina:** Interfaz ágil pensada para venta rápida en terreno durante jornadas presenciales, descontando directamente del inventario general en tiempo real.
+* **⚙️ Configuración y Roles:** Administración de usuarios operadores (`admin` / `operador`) y parámetros operativos del sistema.
+
+---
 
 ## 🛠️ Stack Tecnológico
-- **Frontend:** Aplicación web generada con React / Vite (prototipada en Google AI Studio).
-- **Base de datos:** Firebase Firestore (persistencia en tiempo real).
-- **Infraestructura / Despliegue:** Google Cloud Run (`us-east1`).
 
-## 🔌 Próximas integraciones (Roadmap)
-- [ ] Integración con bot de WhatsApp (webhook / servicio en Go) conectado a Firestore para consultas de stock y armado de pedidos online.
-- [ ] Reportes resumidos de ventas por jornada y canal.
+* **Frontend:** React / TypeScript + Vite (prototipado e iterado en Google AI Studio).
+* **Base de Datos y Autenticación:** Firebase Firestore (persistencia en tiempo real) y Firebase Authentication.
+* **Infraestructura / Despliegue:** Google Cloud Run (`us-east1`).
+* **Blueprint Backend (Referencia):** Arquitectura incluida en Go (`Chi`), PostgreSQL 16 (surtido FEFO y liberación automática de reservas expiradas) y Docker para futura migración o integración con microservicios.
 
-## ⚙️ Configuración local (respaldo)
-1. Clonar el repositorio:
+---
+
+## 🚀 Instalación y Ejecución Local (Respaldo)
+
+1. **Clonar el repositorio:**
    ```bash
-   git clone <URL_DE_TU_REPO>
-   cd <NOMBRE_CARPETA>
+   git clone <URL_DE_TU_REPOSITORIO>
+   cd <NOMBRE_DEL_PROYECTO>
+   ```
 
-   Instalar dependencias:
+2. **Instalar dependencias:**
+   ```bash
+   npm install
+   ```
 
-Bash
-npm install
-Configurar las variables de entorno de Firebase (.env) y levantar el servidor de desarrollo:
+3. **Configurar variables de entorno:**
+   Crea un archivo `.env` en la raíz del proyecto con las credenciales de tu proyecto de Firebase:
+   ```env
+   VITE_FIREBASE_API_KEY=tu_api_key
+   VITE_FIREBASE_AUTH_DOMAIN=tu_proyecto.firebaseapp.com
+   VITE_FIREBASE_PROJECT_ID=tu_project_id
+   VITE_FIREBASE_STORAGE_BUCKET=tu_proyecto.appspot.com
+   VITE_FIREBASE_MESSAGING_SENDER_ID=tu_sender_id
+   VITE_FIREBASE_APP_ID=tu_app_id
+   ```
 
-Bash
-npm run dev
+4. **Levantar entorno de desarrollo:**
+   ```bash
+   npm run dev
+   ```
 
-Si quieres que ajuste alguna sección del `README.md` (por ejemplo, si ya tiene módulo de armado de packs por sabores
+---
+
+## 🔌 Roadmap de Integraciones
+
+- [ ] **Bot de WhatsApp:** Conexión mediante API/Webhook (servicio en Go + Docker) sincronizado con la base de datos para consultar disponibilidad en vivo, armar packs personalizados y registrar reservas online automáticamente.
+- [ ] **Alertas de stock crítico y vencimiento:** Notificaciones automáticas para reposición antes de jornadas de feria.
