@@ -1,6 +1,6 @@
 # 📦 La Bodeguita de la Melivilu — Sistema de Inventario y Ventas (Online + Feria Colina)
 
-Aplicación web integral para la gestión de inventario, control de rentabilidad y operación de ventas multicanal de **La Bodeguita de la Melivilu**. Centraliza el stock unificado en tiempo real para evitar quiebres o sobreventas entre la venta presencial en **Feria Colina** y los **Pedidos Online**.
+Aplicación web para la gestión de inventario, control de rentabilidad y operación de ventas multicanal de **La Bodeguita de la Melivilu**. Centraliza el stock unificado en tiempo real para evitar quiebres o sobreventas entre la venta presencial en **Feria Colina** y los **Pedidos Online**.
 
 ---
 
@@ -24,31 +24,17 @@ Aplicación web integral para la gestión de inventario, control de rentabilidad
 
 ---
 
-## 🚀 Instalación y Ejecución Local (Respaldo)
+## 🚀 Instalación y Ejecución Local
 
-1. **Clonar el repositorio:**
-   ```bash
-   git clone <URL_DE_TU_REPOSITORIO>
-   cd <NOMBRE_DEL_PROYECTO>
-   ```
-
-2. **Instalar dependencias:**
+1. **Instalar dependencias:**
    ```bash
    npm install
    ```
 
-3. **Configurar variables de entorno:**
-   Crea un archivo `.env` en la raíz del proyecto con las credenciales de tu proyecto de Firebase:
-   ```env
-   VITE_FIREBASE_API_KEY=tu_api_key
-   VITE_FIREBASE_AUTH_DOMAIN=tu_proyecto.firebaseapp.com
-   VITE_FIREBASE_PROJECT_ID=tu_project_id
-   VITE_FIREBASE_STORAGE_BUCKET=tu_proyecto.appspot.com
-   VITE_FIREBASE_MESSAGING_SENDER_ID=tu_sender_id
-   VITE_FIREBASE_APP_ID=tu_app_id
-   ```
+2. **Configurar variables de entorno:**
+   Crea un archivo `.env` en la raíz del proyecto con las credenciales de Firebase obtenidas desde la consola de Firebase (`VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`).
 
-4. **Levantar entorno de desarrollo:**
+3. **Levantar entorno de desarrollo:**
    ```bash
    npm run dev
    ```
