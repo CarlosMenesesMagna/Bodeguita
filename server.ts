@@ -26,6 +26,7 @@ import {
   getBootstrapData,
   getDashboardMetrics,
   getSettings,
+  importSKUsBulk,
   listActiveSKUs,
   listFeriaSessions,
   listMovements,
@@ -38,6 +39,8 @@ import {
   updatePack,
   updateSettings,
   updateSKU,
+  type BulkSKUImportMode,
+  type BulkSKUImportRow,
   type PackRuleInput,
 } from './server/repository.ts';
 import type { OrderChannel, PackRecord, SKURecord, SystemSettings } from './server/types.ts';
@@ -223,8 +226,19 @@ async function startServer() {
         }
       }
 
+      const payload = (req.body || {}) as CreateCriticalErrorInput;
+      const rawMsg = typeof payload.message === 'string' ? payload.message.toLowerCase() : '';
+      const rawStack = typeof payload.stackTrace === 'string' ? payload.stackTrace : '';
+      if (
+        rawMsg.includes('websocket closed without opened') ||
+        rawStack.includes('@vite/client')
+      ) {
+        res.status(202).json({ logged: false, ignored: true });
+        return;
+      }
+
       const entry = await recordCriticalError(
-        (req.body || {}) as CreateCriticalErrorInput,
+        payload,
         {
           headerUserAgent:
             typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : '',
@@ -288,6 +302,27 @@ async function startServer() {
       res.status(201).json({ sku });
     } catch (err) {
       sendRouteError(res, err, 'Error creando SKU');
+    }
+  });
+
+  app.post('/api/skus/import', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = (req.body || {}) as {
+        mode?: BulkSKUImportMode;
+        rows?: BulkSKUImportRow[];
+        fileName?: string;
+      };
+      const result = await importSKUsBulk(
+        {
+          mode: body.mode || 'upsert_add',
+          rows: Array.isArray(body.rows) ? body.rows : [],
+          fileName: typeof body.fileName === 'string' ? body.fileName : undefined,
+        },
+        req.user?.email || ''
+      );
+      res.status(201).json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'Error importando inventario desde Excel');
     }
   });
 

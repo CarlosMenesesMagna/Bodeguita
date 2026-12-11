@@ -246,6 +246,14 @@ export interface DashboardMetrics {
     count: number;
   };
   salesHistory7d?: DailySalesPoint[];
+  monthlySalesTotalCLP: number;
+  monthlyOrdersCount: number;
+  monthlyFeriaCount: number;
+  currentAverageMarginPct: number;
+  currentMarginSource: 'real' | 'proyectado';
+  activeOrdersCount: number;
+  pendingPaymentOrdersCount: number;
+  readyToDispatchOrdersCount: number;
   topSelling: Array<{
     skuId: string;
     label: string;

@@ -144,13 +144,37 @@ export async function reportCriticalError(input: ReportCriticalErrorInput): Prom
   }
 }
 
+function isIgnorableRuntimeNoise(msg: string, detail?: unknown, filename?: string): boolean {
+  const lower = msg.toLowerCase();
+  if (
+    lower === 'resizeobserver loop limit exceeded' ||
+    lower === 'resizeobserver loop completed with undelivered notifications.' ||
+    lower === 'script error.' ||
+    lower.includes('aborterror') ||
+    lower.includes('websocket closed without opened')
+  ) {
+    return true;
+  }
+  const stack =
+    detail && typeof detail === 'object' && 'stack' in detail
+      ? String((detail as { stack?: unknown }).stack || '')
+      : '';
+  if (
+    (filename && filename.includes('@vite/client')) ||
+    stack.includes('@vite/client')
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function installGlobalErrorListeners(): void {
   if (typeof window === 'undefined' || globalListenersInstalled) return;
   globalListenersInstalled = true;
 
   window.addEventListener('error', (event) => {
     const msg = event.message || 'Error inesperado de ejecución';
-    if (msg === 'ResizeObserver loop limit exceeded' || msg === 'Script error.') {
+    if (isIgnorableRuntimeNoise(msg, event.error, event.filename)) {
       return;
     }
     void reportCriticalError({
@@ -176,7 +200,13 @@ export function installGlobalErrorListeners(): void {
           ? reason
           : 'Promesa rechazada sin capturar';
 
-    if (!msg || msg.includes('AbortError')) return;
+    if (!msg) return;
+    if (isIgnorableRuntimeNoise(msg, reason)) {
+      if (msg.toLowerCase().includes('websocket closed without opened')) {
+        event.preventDefault();
+      }
+      return;
+    }
 
     const isNetwork =
       msg.includes('Failed to fetch') ||

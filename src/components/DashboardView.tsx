@@ -5,9 +5,11 @@ import {
   BarChart3,
   Calendar,
   Clock,
+  Percent,
   ShoppingBag,
   Store,
   TrendingUp,
+  Wallet,
 } from 'lucide-react';
 import {
   Bar,
@@ -209,9 +211,74 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const totalPeriodMargin = metrics.onlineChannel.netMarginCLP + metrics.feriaChannel.netMarginCLP;
   const totalPeriodMarginPct =
     totalPeriodRevenue > 0 ? (totalPeriodMargin * 100) / totalPeriodRevenue : 0;
+  const currentMarginPct = metrics.currentAverageMarginPct ?? metrics.projectedMarginPct;
+  const marginMeetsTarget = currentMarginPct >= settings.targetMarginPct;
+  const currentMonthLabel = new Date().toLocaleDateString('es-CL', {
+    month: 'long',
+    year: 'numeric',
+  });
 
   return (
     <div className="space-y-6">
+      {/* Tarjetas de resumen ejecutivo de alto nivel */}
+      <section aria-label="Resumen general del negocio" className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <div className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-500">Ventas Totales del Mes</p>
+            <Wallet className="h-4 w-4 text-emerald-600 shrink-0" />
+          </div>
+          <p className="mt-2 font-mono text-2xl font-bold text-slate-900 tabular-nums">
+            {formatCLP(metrics.monthlySalesTotalCLP ?? 0)}
+          </p>
+          <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+            {metrics.monthlyOrdersCount ?? 0} pedidos online · {metrics.monthlyFeriaCount ?? 0} ferias · {currentMonthLabel}
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-500">Margen Promedio Actual</p>
+            <Percent className="h-4 w-4 text-emerald-600 shrink-0" />
+          </div>
+          <p
+            className={`mt-2 font-mono text-2xl font-bold tabular-nums ${
+              marginMeetsTarget ? 'text-emerald-700' : 'text-amber-700'
+            }`}
+          >
+            {currentMarginPct.toFixed(1)}%
+          </p>
+          <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+            {metrics.currentMarginSource === 'real'
+              ? 'Margen real vendido este mes'
+              : 'Margen catálogo activo'}{' '}
+            · meta {settings.targetMarginPct}%
+          </p>
+        </div>
+
+        <div className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-medium text-slate-500">Pedidos en curso</p>
+            <ShoppingBag className="h-4 w-4 text-slate-600 shrink-0" />
+          </div>
+          <div className="mt-2 flex items-baseline justify-between gap-3">
+            <p className="font-mono text-2xl font-bold text-slate-900 tabular-nums">
+              {metrics.activeOrdersCount ?? 0}
+            </p>
+            <button
+              type="button"
+              onClick={() => onNavigate('orders')}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:underline"
+            >
+              <span>Ver pedidos</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <p className="mt-1 font-mono text-xs text-slate-500 tabular-nums">
+            {metrics.pendingPaymentOrdersCount ?? 0} por pagar · {metrics.readyToDispatchOrdersCount ?? 0} por despachar
+          </p>
+        </div>
+      </section>
+
       {/* Filtro de período */}
       <section className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
         <div>

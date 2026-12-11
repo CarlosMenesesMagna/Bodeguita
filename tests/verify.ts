@@ -8,6 +8,7 @@ import {
   listActiveSKUs,
   listPackViews,
   matchesPackRule,
+  planBulkSKUImport,
   toPackView,
   toSKUView,
 } from '../server/repository.ts';
@@ -371,7 +372,71 @@ function runUnitTests() {
   assert.equal(builtLog.deviceType, 'iPhone · Safari');
   assert.equal(builtLog.affectedUser, 'bodeguita@gmail.com');
 
-  console.log('✓ Unit & Domain tests passed (9/9)');
+  // 10. Importación masiva Excel: crear nuevos + sumar stock + sanitización de fórmulas + rechazo por stock bloqueado
+  const bulkPlan = planBulkSKUImport({
+    existingActiveSkus: skus,
+    mode: 'upsert_add',
+    actorEmail: 'carlos.nosk@gmail.com',
+    fileName: 'reposicion-nov.xlsx',
+    rows: [
+      {
+        rowNumber: 2,
+        skuCode: 'MIZ-NAR-100',
+        brand: 'Mizo',
+        name: 'Barra Proteica',
+        flavor: 'Choco Naranja',
+        weightGrams: 100,
+        category: 'Barras',
+        stockFisico: 10,
+        minStock: 5,
+        unitCostCLP: 1150,
+        salePriceCLP: 2290,
+        expiresAt: '2027-01-15',
+      },
+      {
+        rowNumber: 3,
+        skuCode: '=UND-CRU-45',
+        brand: 'Underfive',
+        name: '+Crujiente Prot',
+        flavor: 'Cacao',
+        weightGrams: 45,
+        category: 'Colación dulce',
+        stockFisico: 24,
+        minStock: 8,
+        unitCostCLP: 890,
+        salePriceCLP: 1790,
+        expiresAt: '2027-03-20',
+      },
+    ],
+  });
+  assert.equal(bulkPlan.updates.length, 1);
+  assert.equal(bulkPlan.updates[0].nextRecord.stockFisico, 30); // 20 + 10
+  assert.equal(bulkPlan.inserts.length, 1);
+  assert.equal(bulkPlan.inserts[0].skuCode, 'UND-CRU-45'); // '=' formula prefix stripped
+  assert.equal(bulkPlan.inserts[0].name, 'Crujiente Prot'); // '+' formula prefix stripped
+  assert.equal(bulkPlan.totalUnitsDelta, 34);
+
+  assert.throws(
+    () =>
+      planBulkSKUImport({
+        existingActiveSkus: skus,
+        mode: 'upsert_replace',
+        actorEmail: 'carlos.nosk@gmail.com',
+        rows: [
+          {
+            rowNumber: 2,
+            skuCode: 'MIZ-FRU-100', // tiene 5 bloqueados en feria
+            brand: 'Mizo',
+            name: 'Barra Proteica',
+            stockFisico: 3,
+            salePriceCLP: 2200,
+          },
+        ],
+      }),
+    (err: unknown) => err instanceof DomainError && err.status === 409
+  );
+
+  console.log('✓ Unit & Domain tests passed (10/10)');
 }
 
 async function runHttpChecks() {
@@ -401,7 +466,14 @@ async function runHttpChecks() {
   });
   assert.equal(missingHeaderLogRes.status, 403);
 
-  console.log('✓ Live HTTP & Auth boundary tests passed (8/8)');
+  const unauthImportRes = await fetch(`${baseUrl}/api/skus/import`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'upsert_add', rows: [] }),
+  });
+  assert.equal(unauthImportRes.status, 401);
+
+  console.log('✓ Live HTTP & Auth boundary tests passed (9/9)');
 }
 
 async function runDbReadChecks() {
@@ -417,6 +489,9 @@ async function runDbReadChecks() {
   assert.ok(Array.isArray(errorLogs));
   assert.ok(typeof settings.reserveExpirationMinutes === 'number');
   assert.ok(typeof metrics.capitalCostCLP === 'number');
+  assert.ok(typeof metrics.monthlySalesTotalCLP === 'number');
+  assert.ok(typeof metrics.currentAverageMarginPct === 'number');
+  assert.ok(typeof metrics.activeOrdersCount === 'number');
   assert.equal(metrics.salesHistory7d?.length, 7);
   console.log(`✓ Cloud SQL read checks passed (${skus.length} SKUs, ${packs.length} packs, ${errorLogs.length} error logs sampled)`);
 }

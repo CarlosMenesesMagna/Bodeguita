@@ -84,6 +84,27 @@ function isGsiLoaded(): boolean {
   return Boolean(window.google?.accounts?.id && window.google?.accounts?.oauth2);
 }
 
+function canUseFedCm(): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+  try {
+    // Host iframes (such as preview containers) do not delegate identity-credentials-get
+    if (window.self !== window.top) return false;
+    if (!('IdentityCredential' in window)) return false;
+
+    const docAny = document as Document & {
+      permissionsPolicy?: { allowsFeature?: (name: string) => boolean };
+      featurePolicy?: { allowsFeature?: (name: string) => boolean };
+    };
+    const policy = docAny.permissionsPolicy ?? docAny.featurePolicy;
+    if (policy?.allowsFeature) {
+      return Boolean(policy.allowsFeature('identity-credentials-get'));
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function loadGoogleIdentityScript(forceReload = false): Promise<boolean> {
   if (typeof window === 'undefined') return Promise.resolve(false);
   if (isGsiLoaded()) return Promise.resolve(true);
@@ -165,7 +186,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     const isInAppBrowser =
       /WhatsApp|Instagram|FBAN|FBAV|Line\/|Bytedance|TikTok|Musical/i.test(ua) ||
       (isIOS && !isStandalonePWA && !/Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS/i.test(ua));
-    return { isIOS, isStandalonePWA, isInAppBrowser };
+    const fedCmSupported = canUseFedCm();
+    return { isIOS, isStandalonePWA, isInAppBrowser, fedCmSupported };
   }, []);
 
   const completeFirebaseSignIn = useCallback(
@@ -292,29 +314,31 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         return;
       }
       try {
-        window.google.accounts.id.disableAutoSelect?.();
-        window.google.accounts.id.initialize({
-          client_id: googleOAuthClientId,
-          callback: (resp) => void handleGsiCredential(resp),
-          auto_select: false,
-          itp_support: true,
-          use_fedcm_for_button: true,
-          use_fedcm_for_prompt: true,
-        });
-
-        if (gsiContainerRef.current) {
-          gsiContainerRef.current.innerHTML = '';
-          const width = Math.min(360, Math.max(240, gsiContainerRef.current.clientWidth || 320));
-          window.google.accounts.id.renderButton(gsiContainerRef.current, {
-            type: 'standard',
-            theme: 'outline',
-            size: 'large',
-            text: 'continue_with',
-            shape: 'rectangular',
-            logo_alignment: 'left',
-            locale: 'es',
-            width,
+        if (deviceInfo.fedCmSupported && window.google.accounts.id) {
+          window.google.accounts.id.disableAutoSelect?.();
+          window.google.accounts.id.initialize({
+            client_id: googleOAuthClientId,
+            callback: (resp) => void handleGsiCredential(resp),
+            auto_select: false,
+            itp_support: true,
+            use_fedcm_for_button: true,
+            use_fedcm_for_prompt: false,
           });
+
+          if (gsiContainerRef.current) {
+            gsiContainerRef.current.innerHTML = '';
+            const width = Math.min(360, Math.max(240, gsiContainerRef.current.clientWidth || 320));
+            window.google.accounts.id.renderButton(gsiContainerRef.current, {
+              type: 'standard',
+              theme: 'outline',
+              size: 'large',
+              text: 'continue_with',
+              shape: 'rectangular',
+              logo_alignment: 'left',
+              locale: 'es',
+              width,
+            });
+          }
         }
 
         tokenClientRef.current = window.google.accounts.oauth2.initTokenClient({
@@ -362,6 +386,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
       cancelled = true;
     };
   }, [
+    deviceInfo.fedCmSupported,
     deviceInfo.isIOS,
     deviceInfo.isInAppBrowser,
     deviceInfo.isStandalonePWA,
@@ -514,21 +539,25 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             {/* Acceso directo de Google Identity Services (no redirige a firebaseapp.com) */}
             {googleOAuthClientId && !deviceInfo.isInAppBrowser && (
               <div className="space-y-3">
-                <div
-                  ref={gsiContainerRef}
-                  className={`flex min-h-[44px] w-full items-center justify-center ${
-                    loading ? 'pointer-events-none opacity-60' : ''
-                  } ${!gsiReady ? 'hidden' : ''}`}
-                />
+                {deviceInfo.fedCmSupported && (
+                  <>
+                    <div
+                      ref={gsiContainerRef}
+                      className={`flex min-h-[44px] w-full items-center justify-center ${
+                        loading ? 'pointer-events-none opacity-60' : ''
+                      } ${!gsiReady ? 'hidden' : ''}`}
+                    />
 
-                {gsiReady && (
-                  <div className="relative flex items-center py-0.5">
-                    <div className="grow border-t border-slate-200" />
-                    <span className="mx-3 shrink-0 text-[11px] text-slate-400">
-                      ¿quieres usar otro correo?
-                    </span>
-                    <div className="grow border-t border-slate-200" />
-                  </div>
+                    {gsiReady && (
+                      <div className="relative flex items-center py-0.5">
+                        <div className="grow border-t border-slate-200" />
+                        <span className="mx-3 shrink-0 text-[11px] text-slate-400">
+                          ¿quieres usar otro correo?
+                        </span>
+                        <div className="grow border-t border-slate-200" />
+                      </div>
+                    )}
+                  </>
                 )}
 
                 {gsiStatus === 'error' ? (
@@ -558,7 +587,11 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                     type="button"
                     disabled={loading || !gsiReady}
                     onClick={handleSelectAccountGoogleLogin}
-                    className="flex min-h-[48px] w-full items-center justify-center gap-2.5 rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60"
+                    className={
+                      deviceInfo.fedCmSupported
+                        ? 'flex min-h-[48px] w-full items-center justify-center gap-2.5 rounded-lg border border-slate-300 bg-white px-4 py-3 text-sm font-semibold text-slate-800 transition-colors hover:bg-slate-50 disabled:opacity-60'
+                        : 'flex min-h-[48px] w-full items-center justify-center gap-2.5 rounded-lg bg-emerald-600 px-4 py-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-700 disabled:opacity-60'
+                    }
                   >
                     <svg className="h-4 w-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
                       <path
@@ -571,7 +604,9 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                         ? 'Verificando cuenta...'
                         : gsiStatus === 'loading'
                           ? 'Cargando selector de Google...'
-                          : 'Elegir o cambiar cuenta de Google'}
+                          : deviceInfo.fedCmSupported
+                            ? 'Elegir o cambiar cuenta de Google'
+                            : 'Continuar con Google'}
                     </span>
                     <ArrowRight className="h-4 w-4 shrink-0" />
                   </button>

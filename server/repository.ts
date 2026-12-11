@@ -925,6 +925,313 @@ export async function createSKU(body: Partial<SKURecord>, actorEmail = ''): Prom
   }
 }
 
+export type BulkSKUImportMode = 'upsert_add' | 'upsert_replace' | 'create_only';
+
+export interface BulkSKUImportRow {
+  rowNumber?: number;
+  skuCode: string;
+  brand: string;
+  name: string;
+  flavor?: string;
+  weightGrams?: number;
+  category?: string;
+  stockFisico?: number;
+  minStock?: number;
+  unitCostCLP?: number;
+  salePriceCLP?: number;
+  expiresAt?: string;
+}
+
+export interface BulkSKUImportResult {
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  totalUnitsDelta: number;
+  skus: SKUView[];
+}
+
+function sanitizeSpreadsheetText(raw: unknown, maxLen: number): string {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return '';
+  let text = String(raw).trim();
+  // Strip spreadsheet formula-injection prefixes and control characters
+  text = text.replace(/[\r\n\t]+/g, ' ').replace(/^[=+\-@]+/, '').trim();
+  if (text.length > maxLen) text = text.slice(0, maxLen).trim();
+  return text;
+}
+
+function isValidIsoDateYMD(val: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+  const [y, m, d] = val.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  return (
+    dt.getUTCFullYear() === y &&
+    dt.getUTCMonth() === m - 1 &&
+    dt.getUTCDate() === d
+  );
+}
+
+export function planBulkSKUImport(input: {
+  existingActiveSkus: SKURecord[];
+  rows: BulkSKUImportRow[];
+  mode: BulkSKUImportMode;
+  actorEmail: string;
+  fileName?: string;
+  nowIso?: string;
+}): {
+  inserts: SKURecord[];
+  updates: Array<{ id: string; nextRecord: SKURecord; deltaFisico: number }>;
+  movements: Array<typeof stockMovements.$inferInsert>;
+  skippedCount: number;
+  totalUnitsDelta: number;
+} {
+  if (!Array.isArray(input.rows) || input.rows.length === 0) {
+    throw new DomainError('Debes incluir al menos una fila válida para importar.', 400);
+  }
+  if (input.rows.length > 500) {
+    throw new DomainError('La carga masiva admite un máximo de 500 filas por archivo.', 400);
+  }
+  if (!['upsert_add', 'upsert_replace', 'create_only'].includes(input.mode)) {
+    throw new DomainError('Modo de importación inválido.', 400);
+  }
+
+  const now = input.nowIso || new Date().toISOString();
+  const defaultExpires = new Date(Date.now() + 120 * 86400 * 1000).toISOString().slice(0, 10);
+  const cleanFileName = sanitizeSpreadsheetText(input.fileName || 'archivo.xlsx', 80) || 'archivo.xlsx';
+
+  const existingByCode = new Map<string, SKURecord>();
+  for (const s of input.existingActiveSkus) {
+    if (s.active) {
+      existingByCode.set(s.skuCode.trim().toUpperCase(), s);
+    }
+  }
+
+  const seenBatchCodes = new Set<string>();
+  const inserts: SKURecord[] = [];
+  const updates: Array<{ id: string; nextRecord: SKURecord; deltaFisico: number }> = [];
+  const movements: Array<typeof stockMovements.$inferInsert> = [];
+  let skippedCount = 0;
+  let totalUnitsDelta = 0;
+
+  for (let i = 0; i < input.rows.length; i++) {
+    const raw = input.rows[i];
+    const rowLabel = raw.rowNumber ? `Fila ${raw.rowNumber}` : `Fila ${i + 1}`;
+    const cleanCode = sanitizeSpreadsheetText(raw.skuCode, 48).toUpperCase().replace(/\s+/g, '-');
+    const brand = sanitizeSpreadsheetText(raw.brand, 80);
+    const name = sanitizeSpreadsheetText(raw.name, 120);
+    const flavor = sanitizeSpreadsheetText(raw.flavor ?? 'Original', 80) || 'Original';
+    const category = sanitizeSpreadsheetText(raw.category ?? 'Snack saludable', 80) || 'Snack saludable';
+
+    if (!cleanCode || !brand || !name) {
+      throw new DomainError(`${rowLabel}: Código SKU, marca y producto son obligatorios.`, 400);
+    }
+    if (seenBatchCodes.has(cleanCode)) {
+      throw new DomainError(`${rowLabel}: El código SKU "${cleanCode}" está duplicado dentro del archivo.`, 400);
+    }
+    seenBatchCodes.add(cleanCode);
+
+    const weightGrams = Math.round(Number(raw.weightGrams ?? 30));
+    const importedStock = Math.round(Number(raw.stockFisico ?? 0));
+    const minStock = Math.round(Number(raw.minStock ?? 10));
+    const unitCostCLP = Math.round(Number(raw.unitCostCLP ?? 0));
+    const salePriceCLP = Math.round(Number(raw.salePriceCLP ?? 0));
+    const expiresAt = typeof raw.expiresAt === 'string' && raw.expiresAt.trim()
+      ? raw.expiresAt.trim().slice(0, 10)
+      : defaultExpires;
+
+    if (!Number.isFinite(weightGrams) || weightGrams < 1 || weightGrams > 100000) {
+      throw new DomainError(`${rowLabel} (${cleanCode}): Gramaje inválido.`, 400);
+    }
+    if (!Number.isFinite(importedStock) || importedStock < 0 || importedStock > 1000000) {
+      throw new DomainError(`${rowLabel} (${cleanCode}): Stock inválido.`, 400);
+    }
+    if (!Number.isFinite(minStock) || minStock < 0 || minStock > 100000) {
+      throw new DomainError(`${rowLabel} (${cleanCode}): Stock mínimo inválido.`, 400);
+    }
+    if (!Number.isFinite(unitCostCLP) || unitCostCLP < 0 || unitCostCLP > 10000000) {
+      throw new DomainError(`${rowLabel} (${cleanCode}): Costo unitario CLP inválido.`, 400);
+    }
+    if (!Number.isFinite(salePriceCLP) || salePriceCLP < 100 || salePriceCLP > 10000000) {
+      throw new DomainError(`${rowLabel} (${cleanCode}): Precio de venta debe ser mayor o igual a $100.`, 400);
+    }
+    if (!isValidIsoDateYMD(expiresAt)) {
+      throw new DomainError(`${rowLabel} (${cleanCode}): Fecha de vencimiento inválida (${expiresAt}).`, 400);
+    }
+
+    const existing = existingByCode.get(cleanCode);
+    if (existing) {
+      if (input.mode === 'create_only') {
+        skippedCount += 1;
+        continue;
+      }
+
+      const nextFisico =
+        input.mode === 'upsert_add'
+          ? existing.stockFisico + importedStock
+          : importedStock;
+      const lockedQty = existing.stockReservadoOnline + existing.stockEnFeria;
+      if (nextFisico < lockedQty) {
+        throw new DomainError(
+          `${rowLabel} (${cleanCode}): El nuevo stock (${nextFisico}) es menor al reservado online + feria (${lockedQty}).`,
+          409
+        );
+      }
+
+      const deltaFisico = nextFisico - existing.stockFisico;
+      const nextRecord: SKURecord = {
+        ...existing,
+        brand,
+        name,
+        flavor,
+        weightGrams,
+        category,
+        stockFisico: nextFisico,
+        minStock,
+        unitCostCLP,
+        salePriceCLP,
+        expiresAt,
+        updatedAt: now,
+      };
+      updates.push({ id: existing.id, nextRecord, deltaFisico });
+
+      if (deltaFisico !== 0) {
+        totalUnitsDelta += deltaFisico;
+        movements.push({
+          id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+          skuId: existing.id,
+          skuName: `${nextRecord.brand} ${nextRecord.name} (${nextRecord.flavor} ${nextRecord.weightGrams}g)`,
+          movementType: deltaFisico > 0 ? 'restock' : 'merma',
+          deltaFisico,
+          deltaOnline: 0,
+          deltaFeria: 0,
+          actorEmail: input.actorEmail,
+          note:
+            input.mode === 'upsert_add'
+              ? `Importación Excel (${cleanFileName}): +${deltaFisico} u.`
+              : `Ajuste Excel (${cleanFileName})`,
+          createdAt: now,
+        });
+      }
+      continue;
+    }
+
+    const newSku: SKURecord = {
+      id: `sku-${crypto.randomUUID().slice(0, 8)}`,
+      skuCode: cleanCode,
+      brand,
+      name,
+      flavor,
+      weightGrams,
+      category,
+      stockFisico: importedStock,
+      stockReservadoOnline: 0,
+      stockEnFeria: 0,
+      minStock,
+      unitCostCLP,
+      salePriceCLP,
+      expiresAt,
+      active: true,
+      updatedAt: now,
+    };
+    inserts.push(newSku);
+
+    if (importedStock > 0) {
+      totalUnitsDelta += importedStock;
+      movements.push({
+        id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+        skuId: newSku.id,
+        skuName: `${newSku.brand} ${newSku.name} (${newSku.flavor} ${newSku.weightGrams}g)`,
+        movementType: 'restock',
+        deltaFisico: importedStock,
+        deltaOnline: 0,
+        deltaFeria: 0,
+        actorEmail: input.actorEmail,
+        note: `Alta por Excel (${cleanFileName})`,
+        createdAt: now,
+      });
+    }
+  }
+
+  return {
+    inserts,
+    updates,
+    movements,
+    skippedCount,
+    totalUnitsDelta,
+  };
+}
+
+export async function importSKUsBulk(
+  input: {
+    mode: BulkSKUImportMode;
+    rows: BulkSKUImportRow[];
+    fileName?: string;
+  },
+  actorEmail = ''
+): Promise<BulkSKUImportResult> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const existingActive = await tx
+        .select()
+        .from(skus)
+        .where(eq(skus.active, true))
+        .for('update');
+
+      const plan = planBulkSKUImport({
+        existingActiveSkus: existingActive,
+        rows: input.rows,
+        mode: input.mode,
+        actorEmail,
+        fileName: input.fileName,
+      });
+
+      if (plan.inserts.length > 0) {
+        await tx.insert(skus).values(plan.inserts);
+      }
+
+      for (const upd of plan.updates) {
+        await tx
+          .update(skus)
+          .set({
+            brand: upd.nextRecord.brand,
+            name: upd.nextRecord.name,
+            flavor: upd.nextRecord.flavor,
+            weightGrams: upd.nextRecord.weightGrams,
+            category: upd.nextRecord.category,
+            stockFisico: upd.nextRecord.stockFisico,
+            minStock: upd.nextRecord.minStock,
+            unitCostCLP: upd.nextRecord.unitCostCLP,
+            salePriceCLP: upd.nextRecord.salePriceCLP,
+            expiresAt: upd.nextRecord.expiresAt,
+            updatedAt: upd.nextRecord.updatedAt,
+          })
+          .where(eq(skus.id, upd.id));
+      }
+
+      if (plan.movements.length > 0) {
+        await tx.insert(stockMovements).values(plan.movements);
+      }
+
+      const affectedViews: SKUView[] = [
+        ...plan.inserts.map(toSKUView),
+        ...plan.updates.map((u) => toSKUView(u.nextRecord)),
+      ];
+
+      return {
+        createdCount: plan.inserts.length,
+        updatedCount: plan.updates.length,
+        skippedCount: plan.skippedCount,
+        totalUnitsDelta: plan.totalUnitsDelta,
+        skus: affectedViews,
+      };
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (importSKUsBulk):', error);
+    throw new Error('No se pudo completar la importación desde Excel.', { cause: error });
+  }
+}
+
 export async function updateSKU(id: string, body: Partial<SKURecord>, actorEmail = ''): Promise<SKUView> {
   await ensureDatabaseSeeded();
   try {
@@ -2523,6 +2830,65 @@ function computeDashboardMetricsFromSnapshot(input: {
 
     const salesHistory7d = Array.from(sales7dMap.values());
 
+    // Resumen ejecutivo de alto nivel (mes calendario actual + pedidos activos)
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+    const monthStartMs = monthStart.getTime();
+    let monthlyOnlineCLP = 0;
+    let monthlyOnlineCOGSCLP = 0;
+    let monthlyOrdersCount = 0;
+    let activeOrdersCount = 0;
+    let pendingPaymentOrdersCount = 0;
+    let readyToDispatchOrdersCount = 0;
+
+    for (const o of orderRows) {
+      if (o.status === 'pendiente_pago') {
+        activeOrdersCount += 1;
+        pendingPaymentOrdersCount += 1;
+      } else if (o.status === 'pagado') {
+        activeOrdersCount += 1;
+        readyToDispatchOrdersCount += 1;
+      }
+
+      if (o.status !== 'pagado' && o.status !== 'despachado') continue;
+      const ts = new Date(o.paidAt || o.createdAt).getTime();
+      if (Number.isNaN(ts) || ts < monthStartMs) continue;
+      monthlyOrdersCount += 1;
+      monthlyOnlineCLP += Math.max(0, o.totalCLP - (o.shippingCostCLP || 0));
+      for (const alloc of o.skuAllocations) {
+        const unitCost = alloc.unitCostCLP || skuMap.get(alloc.skuId)?.unitCostCLP || 0;
+        monthlyOnlineCOGSCLP += alloc.qty * unitCost;
+      }
+    }
+
+    let monthlyFeriaCLP = 0;
+    let monthlyFeriaCOGSCLP = 0;
+    let monthlyFeriaCount = 0;
+
+    for (const sess of feriaRows) {
+      if (sess.status !== 'cerrada') continue;
+      const rawDate = sess.sessionDate || sess.closedAt || sess.openedAt;
+      const ts = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+        ? new Date(`${rawDate}T12:00:00`).getTime()
+        : new Date(rawDate).getTime();
+      if (Number.isNaN(ts) || ts < monthStartMs) continue;
+      monthlyFeriaCount += 1;
+      monthlyFeriaCLP += Math.max(0, sess.estimatedRevenueCLP || 0);
+      for (const item of sess.items) {
+        const sold = item.soldQty ?? 0;
+        const unitCost = item.unitCostCLP || skuMap.get(item.skuId)?.unitCostCLP || 0;
+        monthlyFeriaCOGSCLP += sold * unitCost;
+      }
+    }
+
+    const monthlySalesTotalCLP = monthlyOnlineCLP + monthlyFeriaCLP;
+    const monthlyTotalCOGSCLP = monthlyOnlineCOGSCLP + monthlyFeriaCOGSCLP;
+    const currentMarginSource: 'real' | 'proyectado' =
+      monthlySalesTotalCLP > 0 ? 'real' : 'proyectado';
+    const currentAverageMarginPct =
+      monthlySalesTotalCLP > 0
+        ? ((monthlySalesTotalCLP - monthlyTotalCOGSCLP) * 100) / monthlySalesTotalCLP
+        : projectedMarginPct;
+
     return {
       capitalCostCLP,
       potentialRetailCLP,
@@ -2545,6 +2911,14 @@ function computeDashboardMetricsFromSnapshot(input: {
         count: feriaSessionCount,
       },
       salesHistory7d,
+      monthlySalesTotalCLP,
+      monthlyOrdersCount,
+      monthlyFeriaCount,
+      currentAverageMarginPct,
+      currentMarginSource,
+      activeOrdersCount,
+      pendingPaymentOrdersCount,
+      readyToDispatchOrdersCount,
       topSelling: salesRanking.slice(0, 6),
       lowRotationSKUs,
       criticalStockAlerts,

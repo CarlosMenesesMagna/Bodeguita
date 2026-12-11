@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpDown,
   Download,
+  FileSpreadsheet,
   History,
   Package,
   Pencil,
@@ -10,11 +11,14 @@ import {
   Search,
   SlidersHorizontal,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
+import { exportInventoryToExcel } from '../lib/excelInventory';
 import { daysUntil, formatCLP, formatDateTime, formatShortDate } from '../lib/format';
 import type { SKU, StockMovement, SystemSettings } from '../types';
+import { ExcelImportModal } from './ExcelImportModal';
 
 interface InventoryViewProps {
   skus: SKU[];
@@ -67,6 +71,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   const [deletingSkuId, setDeletingSkuId] = useState<string | null>(null);
   const [confirmWipeCatalog, setConfirmWipeCatalog] = useState(false);
   const [wipingCatalog, setWipingCatalog] = useState(false);
+  const [showExcelImport, setShowExcelImport] = useState(false);
   const [modalForceDelete, setModalForceDelete] = useState(false);
   const [skuForm, setSkuForm] = useState({
     skuCode: '',
@@ -426,11 +431,28 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             )}
             <button
               type="button"
+              onClick={() => void exportInventoryToExcel(filteredSKUs, effectiveMin)}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+              title="Descargar libro Excel (.xlsx) con el catálogo filtrado"
+            >
+              <Download className="h-4 w-4 text-slate-500" />
+              <span>Exportar Excel</span>
+            </button>
+            <button
+              type="button"
               onClick={handleExportCSV}
               className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
             >
-              <Download className="h-4 w-4 text-slate-500" />
-              <span>Exportar CSV</span>
+              <Download className="h-4 w-4 text-slate-400" />
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowExcelImport(true)}
+              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
+            >
+              <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
+              <span>Importar Excel</span>
             </button>
             <button
               type="button"
@@ -582,14 +604,24 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   <p className="text-sm font-medium text-slate-700">
                     Tu bodega está vacía y lista para tus propios productos.
                   </p>
-                  <button
-                    type="button"
-                    onClick={openCreateModal}
-                    className="mt-3 inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
-                  >
-                    <Plus className="h-4 w-4" />
-                    <span>Agregar primer SKU</span>
-                  </button>
+                  <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => setShowExcelImport(true)}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
+                    >
+                      <Upload className="h-4 w-4" />
+                      <span>Cargar desde Excel</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={openCreateModal}
+                      className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700"
+                    >
+                      <Plus className="h-4 w-4" />
+                      <span>Agregar primer SKU</span>
+                    </button>
+                  </div>
                 </>
               ) : (
                 <>
@@ -1136,6 +1168,15 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             </form>
           </div>
         </div>
+      )}
+
+      {showExcelImport && (
+        <ExcelImportModal
+          skus={skus}
+          settings={settings}
+          onClose={() => setShowExcelImport(false)}
+          onImported={onRefresh}
+        />
       )}
     </div>
   );
