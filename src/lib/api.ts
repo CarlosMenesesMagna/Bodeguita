@@ -7,10 +7,6 @@ export function setAuthToken(token: string | null): void {
   inMemoryToken = token;
 }
 
-export function getAuthToken(): string | null {
-  return inMemoryToken;
-}
-
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {

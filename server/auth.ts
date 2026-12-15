@@ -1,7 +1,7 @@
-import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { adminAuth } from '../src/lib/firebase-admin.ts';
 import { ForbiddenAccessError, getOrCreateAuthorizedUser, type AppUser } from '../src/db/users.ts';
+import { verifyProvidedBotKey } from './botToken.ts';
 
 export interface AuthenticatedRequest extends Request {
   user?: AppUser;
@@ -88,21 +88,23 @@ export function requireAdmin(
   next();
 }
 
-export function requireBotOrAuth(
+export async function requireBotOrAuth(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction
-): void {
-  const configuredBotKey = process.env.WHATSAPP_BOT_API_KEY?.trim();
+): Promise<void> {
   const providedKey = req.headers['x-bot-api-key'];
-  if (
-    configuredBotKey &&
-    typeof providedKey === 'string' &&
-    providedKey.length === configuredBotKey.length &&
-    crypto.timingSafeEqual(Buffer.from(providedKey), Buffer.from(configuredBotKey))
-  ) {
-    next();
+  if (typeof providedKey === 'string' && providedKey.trim().length > 0) {
+    const valid = await verifyProvidedBotKey(providedKey);
+    if (valid) {
+      next();
+      return;
+    }
+    res.status(401).json({
+      error: 'API Key del bot (x-bot-api-key) inválida o aún no configurada en el servidor.',
+    });
     return;
   }
-  void requireAuth(req, res, next);
+  await requireAuth(req, res, next);
 }
+

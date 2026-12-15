@@ -173,6 +173,29 @@ export interface FeriaSession {
   items: FeriaItem[];
 }
 
+export type POSPaymentMethod = 'efectivo' | 'tarjeta' | 'transferencia' | 'webpay';
+export type POSDocumentType = 'boleta' | 'comprobante_interno';
+export type POSSaleStatus = 'completada' | 'anulada';
+
+export interface POSSale {
+  id: string;
+  saleNumber: string;
+  documentType: POSDocumentType;
+  paymentMethod: POSPaymentMethod;
+  customerName: string;
+  subtotalCLP: number;
+  discountCLP: number;
+  totalCLP: number;
+  amountPaidCLP: number;
+  changeCLP: number;
+  notes: string;
+  status: POSSaleStatus;
+  cashierEmail: string;
+  items: OrderItem[];
+  skuAllocations: Array<{ skuId: string; qty: number; unitCostCLP?: number }>;
+  createdAt: string;
+}
+
 export interface StockMovement {
   id: string;
   skuId: string;
@@ -185,7 +208,9 @@ export interface StockMovement {
     | 'online_release'
     | 'feria_load'
     | 'feria_sale'
-    | 'feria_return';
+    | 'feria_return'
+    | 'pos_sale'
+    | 'pos_void';
   deltaFisico: number;
   deltaOnline: number;
   deltaFeria: number;
@@ -200,6 +225,7 @@ export interface DailySalesPoint {
   label: string;
   onlineCLP: number;
   feriaCLP: number;
+  posCLP?: number;
   totalCLP: number;
   operationsCount: number;
 }
@@ -245,10 +271,18 @@ export interface DashboardMetrics {
     marginPct: number;
     count: number;
   };
+  posChannel?: {
+    revenueCLP: number;
+    cogsCLP: number;
+    netMarginCLP: number;
+    marginPct: number;
+    count: number;
+  };
   salesHistory7d?: DailySalesPoint[];
   monthlySalesTotalCLP: number;
   monthlyOrdersCount: number;
   monthlyFeriaCount: number;
+  monthlyPosCount?: number;
   currentAverageMarginPct: number;
   currentMarginSource: 'real' | 'proyectado';
   activeOrdersCount: number;

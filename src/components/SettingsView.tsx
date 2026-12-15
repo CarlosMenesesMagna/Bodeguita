@@ -1,10 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Bot,
   Bug,
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   RefreshCw,
   Save,
   Search,
@@ -13,6 +15,7 @@ import {
   Trash2,
   UserPlus,
   Users,
+  X,
 } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatCLP } from '../lib/format';
@@ -80,6 +83,22 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
   const [clearingLogs, setClearingLogs] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
+
+  // Token de Acceso Bot WhatsApp (Admin)
+  const [botTokenStatus, setBotTokenStatus] = useState<{
+    configuredViaEnv: boolean;
+    hasDbToken: boolean;
+    label: string;
+    tokenPrefix: string;
+    createdBy: string;
+    updatedAt: string | null;
+  } | null>(null);
+  const [loadingBotToken, setLoadingBotToken] = useState(false);
+  const [rotatingBotToken, setRotatingBotToken] = useState(false);
+  const [revokingBotToken, setRevokingBotToken] = useState(false);
+  const [revealedBotToken, setRevealedBotToken] = useState<string | null>(null);
+  const [copiedBotToken, setCopiedBotToken] = useState(false);
+  const [botTokenError, setBotTokenError] = useState<string | null>(null);
 
   useEffect(() => {
     setForm(settings);
@@ -156,10 +175,75 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const loadBotTokenStatus = async () => {
+    if (user.role !== 'admin') return;
+    setLoadingBotToken(true);
+    setBotTokenError(null);
+    try {
+      const res = await apiRequest<{
+        configuredViaEnv: boolean;
+        hasDbToken: boolean;
+        label: string;
+        tokenPrefix: string;
+        createdBy: string;
+        updatedAt: string | null;
+      }>('/api/v1/bot-token');
+      setBotTokenStatus(res);
+    } catch (err) {
+      setBotTokenError(err instanceof Error ? err.message : 'No se pudo consultar el estado del token.');
+    } finally {
+      setLoadingBotToken(false);
+    }
+  };
+
+  const handleRotateBotToken = async () => {
+    setRotatingBotToken(true);
+    setBotTokenError(null);
+    setCopiedBotToken(false);
+    try {
+      const res = await apiRequest<{ token: string; tokenPrefix: string; updatedAt: string }>(
+        '/api/v1/bot-token/rotate',
+        { method: 'POST' }
+      );
+      setRevealedBotToken(res.token);
+      await loadBotTokenStatus();
+    } catch (err) {
+      setBotTokenError(err instanceof Error ? err.message : 'No se pudo generar el token.');
+    } finally {
+      setRotatingBotToken(false);
+    }
+  };
+
+  const handleRevokeBotToken = async () => {
+    setRevokingBotToken(true);
+    setBotTokenError(null);
+    setRevealedBotToken(null);
+    try {
+      await apiRequest('/api/v1/bot-token', { method: 'DELETE' });
+      await loadBotTokenStatus();
+    } catch (err) {
+      setBotTokenError(err instanceof Error ? err.message : 'No se pudo revocar el token.');
+    } finally {
+      setRevokingBotToken(false);
+    }
+  };
+
+  const handleCopyBotToken = async () => {
+    if (!revealedBotToken) return;
+    try {
+      await navigator.clipboard.writeText(revealedBotToken);
+      setCopiedBotToken(true);
+      setTimeout(() => setCopiedBotToken(false), 2000);
+    } catch {
+      // Fallback: user can select text directly
+    }
+  };
+
   useEffect(() => {
     void loadAllPacks();
     void loadTeam();
     void loadErrorLogs();
+    void loadBotTokenStatus();
   }, [user.role]);
 
   const handleSaveSettings = async (e: React.FormEvent) => {
@@ -323,19 +407,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     <div className="space-y-6">
       {/* Parámetros globales editables */}
       <section className="rounded-xl border border-slate-200 bg-white p-5">
-        <div className="flex items-center gap-2">
-          <Sliders className="h-4 w-4 text-emerald-600" />
-          <h2 className="text-base font-semibold text-slate-900">
-            Parámetros Operativos Editables (Sin tocar código)
-          </h2>
+        <div className="border-b border-slate-100 pb-3">
+          <div className="flex items-center gap-2">
+            <Sliders className="h-4 w-4 text-emerald-600" />
+            <h2 className="text-base font-semibold text-slate-900">
+              Parámetros Operativos Editables (Sin tocar código)
+            </h2>
+          </div>
+          <p className="mt-1 text-xs text-slate-500">
+            Ajusta reglas de expiración de reservas WhatsApp, alertas de inventario y metas de rentabilidad.
+          </p>
         </div>
-        <p className="mt-1 text-xs text-slate-500">
-          Ajusta reglas de expiración de reservas WhatsApp, alertas de inventario y metas de rentabilidad.
-        </p>
 
         <form
           onSubmit={handleSaveSettings}
-          className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
+          className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3"
         >
           <div>
             <label className="block text-xs font-medium text-slate-700">
@@ -350,7 +436,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setForm({ ...form, reserveExpirationMinutes: Number(e.target.value) || 30 })
               }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+              className="mt-1 h-11 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"
             />
             <p className="mt-1 text-[11px] text-slate-400">
               Libera reservas pendiente_pago vencidas automáticamente.
@@ -369,7 +455,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setForm({ ...form, globalMinStockThreshold: Number(e.target.value) || 0 })
               }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+              className="mt-1 h-11 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"
             />
             <p className="mt-1 text-[11px] text-slate-400">
               Se usa cuando un SKU tiene mínimo propio igual a 0.
@@ -389,7 +475,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setForm({ ...form, expirationAlertDays: Number(e.target.value) || 30 })
               }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+              className="mt-1 h-11 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"
             />
             <p className="mt-1 text-[11px] text-slate-400">
               Destaca lotes por vencer y prioriza FEFO en packs.
@@ -410,7 +496,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setForm({ ...form, targetMarginPct: Number(e.target.value) || 0 })
               }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+              className="mt-1 h-11 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"
             />
             <p className="mt-1 text-[11px] text-slate-400">
               Referencia para evaluar rentabilidad por SKU y pack.
@@ -430,7 +516,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setForm({ ...form, defaultShippingCostCLP: Number(e.target.value) || 0 })
               }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+              className="mt-1 h-11 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"
             />
             <p className="mt-1 text-[11px] text-slate-400">
               Se precarga al crear pedidos y en el catálogo del bot.
@@ -450,7 +536,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               onChange={(e) =>
                 setForm({ ...form, sessionDurationHours: Number(e.target.value) || 12 })
               }
-              className="mt-1 min-h-[44px] w-full rounded-lg border border-slate-300 px-3 font-mono text-sm"
+              className="mt-1 h-11 w-full rounded-lg border border-slate-300 bg-white px-3 font-mono text-sm tabular-nums"
             />
             <p className="mt-1 text-[11px] text-slate-400">
               Referencia operativa de renovación de sesión.
@@ -484,7 +570,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Edición rápida de Costos y Precios por SKU */}
       <section className="rounded-xl border border-slate-200 bg-white p-5">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex flex-col gap-3 border-b border-slate-100 pb-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <h3 className="text-sm font-semibold text-slate-900">
               Precios de Venta y Costos Unitarios por SKU
@@ -494,15 +580,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </p>
           </div>
 
-          <div className="relative w-full sm:w-64">
+          <div className="relative w-full sm:w-72">
             <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
             <input
               type="text"
               placeholder="Filtrar SKU o sabor..."
               value={skuSearch}
               onChange={(e) => setSkuSearch(e.target.value)}
-              className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 text-xs focus:border-emerald-600 focus:bg-white focus:outline-none"
+              className="h-10 w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-8 text-xs focus:border-emerald-600 focus:bg-white focus:outline-none"
             />
+            {skuSearch && (
+              <button
+                type="button"
+                onClick={() => setSkuSearch('')}
+                className="absolute right-2 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200/70 hover:text-slate-700"
+                aria-label="Limpiar filtro de SKU"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
           </div>
         </div>
 
@@ -557,7 +653,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             [sku.id]: { ...draft, unitCostCLP: Number(e.target.value) || 0 },
                           })
                         }
-                        className="h-11 w-28 rounded-lg border border-slate-300 px-2.5 text-right font-mono text-xs"
+                        className="h-10 w-28 rounded-lg border border-slate-300 bg-white px-2.5 text-right font-mono text-xs tabular-nums"
                       />
                     </td>
                     <td className="px-3 py-2.5 text-right">
@@ -571,7 +667,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                             [sku.id]: { ...draft, salePriceCLP: Number(e.target.value) || 100 },
                           })
                         }
-                        className="h-11 w-28 rounded-lg border border-slate-300 px-2.5 text-right font-mono text-xs"
+                        className="h-10 w-28 rounded-lg border border-slate-300 bg-white px-2.5 text-right font-mono text-xs tabular-nums"
                       />
                     </td>
                     <td
@@ -586,7 +682,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="button"
                         disabled={!changed || savingSkuId === sku.id}
                         onClick={() => void handleSaveSKUPrices(sku.id)}
-                        className="min-h-[44px] rounded-lg border border-slate-200 px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40"
+                        className="inline-flex h-10 items-center justify-center rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-40 whitespace-nowrap"
                       >
                         {savedSkuId === sku.id
                           ? 'Guardado'
@@ -605,18 +701,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
       {/* Activación de Packs + Equipo y Accesos Google Sign-In */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <h3 className="text-sm font-semibold text-slate-900">
-            Activación de Packs Promocionales
-          </h3>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Pausa temporalmente un pack sin borrarlo para que el bot de WhatsApp deje de ofrecerlo.
-          </p>
+        <div className="flex h-full flex-col rounded-xl border border-slate-200 bg-white p-5">
+          <div className="border-b border-slate-100 pb-3">
+            <h3 className="text-sm font-semibold text-slate-900">
+              Activación de Packs Promocionales
+            </h3>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Pausa temporalmente un pack sin borrarlo para que el bot de WhatsApp deje de ofrecerlo.
+            </p>
+          </div>
 
           {allPacks.length === 0 ? (
             <p className="mt-4 text-xs text-slate-400">No hay packs registrados.</p>
           ) : (
-            <ul className="mt-4 divide-y divide-slate-100 text-xs">
+            <ul className="mt-2 divide-y divide-slate-100 text-xs">
               {allPacks.map((pack) => (
                 <li key={pack.id} className="flex items-center justify-between gap-3 py-3">
                   <div className="min-w-0">
@@ -630,9 +728,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     type="button"
                     disabled={togglingPackId === pack.id}
                     onClick={() => void handleTogglePack(pack)}
-                    className={`min-h-[44px] rounded-lg border px-3 text-xs font-semibold shrink-0 ${
+                    className={`inline-flex h-10 items-center justify-center rounded-lg border px-3 text-xs font-semibold whitespace-nowrap shrink-0 ${
                       pack.active
-                        ? 'border-slate-200 text-slate-700 hover:bg-slate-50'
+                        ? 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
                         : 'border-emerald-600 bg-emerald-50 text-emerald-800 hover:bg-emerald-100'
                     }`}
                   >
@@ -645,16 +743,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </div>
 
         {/* Equipo autorizado Google Sign-In */}
-        <div className="rounded-xl border border-slate-200 bg-white p-5">
-          <div className="flex items-center gap-2">
-            <Users className="h-4 w-4 text-emerald-600" />
-            <h3 className="text-sm font-semibold text-slate-900">
-              Equipo y Accesos (Google Sign-In)
-            </h3>
+        <div className="flex h-full flex-col rounded-xl border border-slate-200 bg-white p-5">
+          <div className="border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <Users className="h-4 w-4 text-emerald-600" />
+              <h3 className="text-sm font-semibold text-slate-900">
+                Equipo y Accesos (Google Sign-In)
+              </h3>
+            </div>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Autoriza el correo Gmail de tu pareja o equipo para que puedan ingresar con Google desde su PC o tablet.
+            </p>
           </div>
-          <p className="mt-0.5 text-xs text-slate-500">
-            Autoriza el correo Gmail de tu pareja o equipo para que puedan ingresar con Google desde su PC o tablet.
-          </p>
 
           {user.role !== 'admin' ? (
             <div className="mt-4 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs text-slate-600">
@@ -778,6 +878,119 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           )}
         </div>
       </section>
+
+      {/* Token de Acceso para Bot WhatsApp / Hermes (Solo Admin) */}
+      {user.role === 'admin' && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+            <div>
+              <div className="flex items-center gap-2">
+                <Bot className="h-4 w-4 text-emerald-600" />
+                <h3 className="text-sm font-semibold text-slate-900">
+                  Acceso API para Bot WhatsApp (Hermes)
+                </h3>
+              </div>
+              <p className="mt-0.5 text-xs text-slate-500">
+                Genera un token seguro administrado por el servidor para autenticar las consultas y reservas del bot sin iniciar sesión con Google.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={rotatingBotToken || loadingBotToken}
+                onClick={() => void handleRotateBotToken()}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${rotatingBotToken ? 'animate-spin' : ''}`} />
+                <span>
+                  {rotatingBotToken
+                    ? 'Generando...'
+                    : botTokenStatus?.hasDbToken
+                      ? 'Rotar Token del Bot'
+                      : 'Generar Token del Bot'}
+                </span>
+              </button>
+              {botTokenStatus?.hasDbToken && (
+                <button
+                  type="button"
+                  disabled={revokingBotToken}
+                  onClick={() => void handleRevokeBotToken()}
+                  className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{revokingBotToken ? 'Revocando...' : 'Revocar'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {botTokenError && (
+            <div className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {botTokenError}
+            </div>
+          )}
+
+          {revealedBotToken && (
+            <div className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-4">
+              <p className="text-xs font-semibold text-emerald-900">
+                Token generado — cópialo ahora y entrégalo a Hermes (no se volverá a mostrar completo):
+              </p>
+              <div className="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+                <code className="flex-1 select-all break-all rounded-md border border-emerald-200 bg-white px-3 py-2 font-mono text-xs text-slate-900">
+                  {revealedBotToken}
+                </code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyBotToken()}
+                  className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 shrink-0"
+                >
+                  {copiedBotToken ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedBotToken ? 'Copiado' : 'Copiar token'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-4 grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700 sm:grid-cols-2">
+            <div>
+              <div className="font-semibold text-slate-900">Estado actual en servidor</div>
+              {loadingBotToken ? (
+                <p className="mt-1 text-slate-400">Verificando estado...</p>
+              ) : botTokenStatus?.hasDbToken ? (
+                <p className="mt-1">
+                  Token activo:{' '}
+                  <span className="font-mono font-semibold text-emerald-700">
+                    {botTokenStatus.tokenPrefix}
+                  </span>
+                  {botTokenStatus.updatedAt && (
+                    <span className="block text-[11px] text-slate-500">
+                      Actualizado: {new Date(botTokenStatus.updatedAt).toLocaleString('es-CL')}
+                    </span>
+                  )}
+                </p>
+              ) : botTokenStatus?.configuredViaEnv ? (
+                <p className="mt-1 text-emerald-700 font-medium">
+                  Activo mediante variable de entorno del servidor.
+                </p>
+              ) : (
+                <p className="mt-1 text-amber-700 font-medium">
+                  Sin token configurado aún. Pulsa &ldquo;Generar Token del Bot&rdquo; para habilitar a Hermes.
+                </p>
+              )}
+            </div>
+
+            <div>
+              <div className="font-semibold text-slate-900">Endpoints autenticados por x-bot-api-key</div>
+              <ul className="mt-1 space-y-0.5 font-mono text-[11px] text-slate-600">
+                <li>GET /api/bot/catalog</li>
+                <li>POST /api/bot/reserve</li>
+                <li>POST /api/bot/orders/:id/payment-proof</li>
+              </ul>
+            </div>
+          </div>
+        </section>
+      )}
 
       {/* Preparar Bodega para Producción (Admin) */}
       {user.role === 'admin' && (
@@ -907,37 +1120,39 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </div>
 
-          <div className="mt-4 flex flex-wrap gap-1.5">
-            {(
-              [
-                { key: 'all', label: `Todos (${errorLogs.length})` },
-                {
-                  key: 'auth',
-                  label: `Autenticación (${errorLogs.filter((l) => l.category === 'auth').length})`,
-                },
-                {
-                  key: 'network',
-                  label: `Red / API (${errorLogs.filter((l) => l.category === 'network').length})`,
-                },
-                {
-                  key: 'runtime',
-                  label: `Ejecución (${errorLogs.filter((l) => l.category === 'runtime').length})`,
-                },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                onClick={() => setLogFilter(tab.key)}
-                className={`min-h-[36px] rounded-lg border px-3 text-xs font-semibold transition-colors ${
-                  logFilter === tab.key
-                    ? 'border-emerald-600 bg-emerald-50 text-emerald-800'
-                    : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          <div className="mt-4 overflow-x-auto pb-1">
+            <div className="inline-flex rounded-lg bg-slate-100 p-1">
+              {(
+                [
+                  { key: 'all', label: `Todos (${errorLogs.length})` },
+                  {
+                    key: 'auth',
+                    label: `Autenticación (${errorLogs.filter((l) => l.category === 'auth').length})`,
+                  },
+                  {
+                    key: 'network',
+                    label: `Red / API (${errorLogs.filter((l) => l.category === 'network').length})`,
+                  },
+                  {
+                    key: 'runtime',
+                    label: `Ejecución (${errorLogs.filter((l) => l.category === 'runtime').length})`,
+                  },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.key}
+                  type="button"
+                  onClick={() => setLogFilter(tab.key)}
+                  className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap tabular-nums ${
+                    logFilter === tab.key
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
           </div>
 
           {logsError && (
@@ -966,25 +1181,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div key={log.id} className="p-3.5 text-xs">
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                           <span
-                            className={`rounded-md px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                            className={`font-mono text-[11px] font-bold uppercase tracking-wide ${
                               log.category === 'auth'
-                                ? 'bg-amber-50 text-amber-800'
+                                ? 'text-amber-700'
                                 : log.category === 'network'
-                                  ? 'bg-red-50 text-red-700'
-                                  : 'bg-slate-100 text-slate-700'
+                                  ? 'text-red-700'
+                                  : 'text-slate-700'
                             }`}
                           >
                             {catLabel}
                           </span>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
                           {log.errorCode && (
-                            <span className="font-mono text-[11px] font-semibold text-slate-700">
-                              {log.errorCode}
-                            </span>
+                            <>
+                              <span className="font-mono text-[11px] font-semibold text-slate-700">
+                                {log.errorCode}
+                              </span>
+                              <span aria-hidden="true" className="text-slate-300">
+                                ·
+                              </span>
+                            </>
                           )}
                           <span className="font-medium text-slate-800">{log.deviceType}</span>
-                          <span className="text-slate-400">·</span>
+                          <span aria-hidden="true" className="text-slate-300">
+                            ·
+                          </span>
                           <span className="font-mono text-[11px] text-slate-600">
                             {log.affectedUser || 'pre-login'}
                           </span>

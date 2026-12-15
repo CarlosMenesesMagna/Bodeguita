@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, ChevronDown, ChevronUp, Minus, Plus, Search, Store, Truck } from 'lucide-react';
+import { CheckCircle2, ChevronDown, ChevronUp, Minus, Plus, Search, Store, Truck, X } from 'lucide-react';
 import { apiRequest } from '../lib/api';
 import { formatCLP, formatDateTime, formatShortDate } from '../lib/format';
 import type { FeriaSession, SKU } from '../types';
@@ -203,7 +203,7 @@ export const FeriaView: React.FC<FeriaViewProps> = ({ skus, sessions, onRefresh 
                 </p>
               </div>
 
-              <div className="grid grid-cols-2 gap-3 rounded-lg bg-slate-50 p-3.5 text-right sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-left sm:grid-cols-4 sm:text-right">
                 <div>
                   <div className="text-[11px] text-slate-500">Cargado / Vend.</div>
                   <div className="font-mono text-sm font-semibold text-slate-900 tabular-nums">
@@ -232,25 +232,36 @@ export const FeriaView: React.FC<FeriaViewProps> = ({ skus, sessions, onRefresh 
             </div>
 
             {/* Filtro rápido en terreno */}
-            <div className="mt-4 flex flex-col gap-2 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
+            <div className="mt-4 flex flex-col gap-2.5 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
               <div className="relative flex-1">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
+                  inputMode="search"
                   placeholder="Filtrar producto o sabor..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm focus:border-emerald-600 focus:bg-white focus:outline-none"
+                  className="h-11 w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-9 text-sm focus:border-emerald-600 focus:bg-white focus:outline-none"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Limpiar búsqueda"
+                    className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
               </div>
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+              <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1">
                 <button
                   type="button"
                   onClick={() => setBrandFilter('all')}
-                  className={`min-h-[44px] rounded-lg px-3 text-xs font-semibold whitespace-nowrap ${
+                  className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     brandFilter === 'all'
-                      ? 'bg-slate-900 text-white'
-                      : 'border border-slate-200 bg-white text-slate-600'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   Todas
@@ -260,10 +271,10 @@ export const FeriaView: React.FC<FeriaViewProps> = ({ skus, sessions, onRefresh 
                     key={b}
                     type="button"
                     onClick={() => setBrandFilter(b)}
-                    className={`min-h-[44px] rounded-lg px-3 text-xs font-semibold whitespace-nowrap ${
+                    className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       brandFilter === b
-                        ? 'bg-slate-900 text-white'
-                        : 'border border-slate-200 bg-white text-slate-600'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     {b}
@@ -463,25 +474,36 @@ export const FeriaView: React.FC<FeriaViewProps> = ({ skus, sessions, onRefresh 
             </div>
 
             {/* Buscador + filtros por marca para tablet */}
-            <div className="mt-4 flex flex-col gap-2 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
+            <div className="mt-4 flex flex-col gap-2.5 border-t border-slate-100 pt-4 sm:flex-row sm:items-center">
               <div className="relative flex-1">
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                 <input
                   type="text"
+                  inputMode="search"
                   placeholder="Buscar producto, sabor o código..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-3 text-sm focus:border-emerald-600 focus:bg-white focus:outline-none"
+                  className="h-11 w-full rounded-lg border border-slate-200 bg-slate-50 pl-9 pr-9 text-sm focus:border-emerald-600 focus:bg-white focus:outline-none"
                 />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery('')}
+                    aria-label="Limpiar búsqueda"
+                    className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-200 hover:text-slate-700"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
               </div>
-              <div className="flex items-center gap-1.5 overflow-x-auto pb-1 sm:pb-0">
+              <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1">
                 <button
                   type="button"
                   onClick={() => setBrandFilter('all')}
-                  className={`min-h-[44px] rounded-lg px-3 text-xs font-semibold whitespace-nowrap ${
+                  className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                     brandFilter === 'all'
-                      ? 'bg-slate-900 text-white'
-                      : 'border border-slate-200 bg-white text-slate-600'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   Todas
@@ -491,10 +513,10 @@ export const FeriaView: React.FC<FeriaViewProps> = ({ skus, sessions, onRefresh 
                     key={b}
                     type="button"
                     onClick={() => setBrandFilter(b)}
-                    className={`min-h-[44px] rounded-lg px-3 text-xs font-semibold whitespace-nowrap ${
+                    className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       brandFilter === b
-                        ? 'bg-slate-900 text-white'
-                        : 'border border-slate-200 bg-white text-slate-600'
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
                     {b}

@@ -213,3 +213,31 @@ export const criticalErrorLogs = pgTable('critical_error_logs', {
   createdAt: text('created_at').notNull(),
 });
 
+export const botApiTokens = pgTable('bot_api_tokens', {
+  id: integer('id').primaryKey().default(1),
+  label: text('label').notNull().default('Bot WhatsApp (Hermes)'),
+  tokenHash: text('token_hash').notNull(),
+  tokenPrefix: text('token_prefix').notNull(),
+  createdBy: text('created_by').notNull().default(''),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const posSales = pgTable('pos_sales', {
+  id: text('id').primaryKey(),
+  saleNumber: text('sale_number').notNull(),
+  documentType: text('document_type').notNull().default('boleta'),
+  paymentMethod: text('payment_method').notNull().default('efectivo'),
+  customerName: text('customer_name').notNull().default('Cliente Presencial'),
+  subtotalCLP: integer('subtotal_clp').notNull(),
+  discountCLP: integer('discount_clp').notNull().default(0),
+  totalCLP: integer('total_clp').notNull(),
+  amountPaidCLP: integer('amount_paid_clp').notNull(),
+  changeCLP: integer('change_clp').notNull().default(0),
+  notes: text('notes').notNull().default(''),
+  status: text('status').notNull().default('completada'),
+  cashierEmail: text('cashier_email').notNull().default(''),
+  items: jsonb('items').$type<OrderItemJSON[]>().notNull(),
+  skuAllocations: jsonb('sku_allocations').$type<OrderSkuAllocationJSON[]>().notNull(),
+  createdAt: text('created_at').notNull(),
+});
+

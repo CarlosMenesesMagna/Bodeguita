@@ -1,10 +1,19 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Download, Smartphone, X } from 'lucide-react';
 import { usePWAInstall } from '../hooks/usePWAInstall';
 
 export const PWAInstallButton: React.FC = () => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  useEffect(() => {
+    if (!showIOSGuide) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowIOSGuide(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showIOSGuide]);
 
   if (isInstalled) {
     return null;
@@ -15,10 +24,12 @@ export const PWAInstallButton: React.FC = () => {
       <button
         type="button"
         onClick={() => void install()}
-        className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+        className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+        title="Instalar aplicación"
       >
-        <Download className="h-4 w-4 text-emerald-600" />
-        <span>Instalar App</span>
+        <Download className="h-4 w-4 text-emerald-600 shrink-0" />
+        <span className="hidden sm:inline">Instalar App</span>
+        <span className="sm:hidden">App</span>
       </button>
     );
   }
@@ -29,15 +40,23 @@ export const PWAInstallButton: React.FC = () => {
         <button
           type="button"
           onClick={() => setShowIOSGuide(true)}
-          className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+          className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 sm:px-3 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap shrink-0"
+          title="Instalar en iPad o iPhone"
         >
-          <Smartphone className="h-4 w-4 text-emerald-600" />
-          <span>Instalar en iPad/iPhone</span>
+          <Smartphone className="h-4 w-4 text-emerald-600 shrink-0" />
+          <span className="hidden sm:inline">Instalar en iPad/iPhone</span>
+          <span className="sm:hidden">Instalar</span>
         </button>
 
         {showIOSGuide && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
-            <div className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6">
+          <div
+            onClick={() => setShowIOSGuide(false)}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-sm rounded-xl border border-slate-200 bg-white p-6"
+            >
               <div className="flex items-start justify-between gap-4">
                 <h3 className="text-base font-semibold text-slate-900">Instalar Melivilu en iPad / iPhone</h3>
                 <button

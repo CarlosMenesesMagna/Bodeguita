@@ -1,11 +1,12 @@
 import crypto from 'crypto';
-import { asc, desc, eq, inArray } from 'drizzle-orm';
+import { asc, count, desc, eq, inArray } from 'drizzle-orm';
 import { db } from '../src/db/index.ts';
 import {
   feriaSessions,
   orders,
   packRules,
   packs,
+  posSales,
   skus,
   stockMovements,
   systemSettings,
@@ -20,6 +21,9 @@ import type {
   PackRuleRecord,
   PackRuleType,
   PackView,
+  POSDocumentType,
+  POSPaymentMethod,
+  POSSaleRecord,
   SKURecord,
   SKUView,
   StockMovementRecord,
@@ -204,17 +208,22 @@ export function computeOrderReservationPlan(params: {
     throw new DomainError('Nombre y teléfono del cliente son obligatorios.', 400);
   }
 
+  const skuById = new Map<string, SKURecord>();
   const availMap = new Map<string, number>();
   for (const s of allSkus) {
     if (s.active) {
+      skuById.set(s.id, s);
       availMap.set(s.id, s.stockFisico - s.stockReservadoOnline - s.stockEnFeria);
     }
   }
+  const packById = new Map<string, PackRecord>();
+  for (const p of allPacks) {
+    if (p.active) packById.set(p.id, p);
+  }
 
-  const fefoSkus = allSkus
-    .filter((s) => s.active)
-    .slice()
-    .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt) || a.id.localeCompare(b.id));
+  const fefoSkus = Array.from(skuById.values()).sort(
+    (a, b) => a.expiresAt.localeCompare(b.expiresAt) || a.id.localeCompare(b.id)
+  );
 
   const skuDemand = new Map<string, number>();
   const orderItems: OrderItemRecord[] = [];
@@ -226,7 +235,7 @@ export function computeOrderReservationPlan(params: {
     }
 
     if (item.itemType === 'sku') {
-      const sku = allSkus.find((s) => s.id === item.skuId && s.active);
+      const sku = item.skuId ? skuById.get(item.skuId) : undefined;
       if (!sku) throw new DomainError('SKU no encontrado o inactivo.', 404);
       const avail = availMap.get(sku.id) ?? 0;
       if (avail < item.quantity) {
@@ -247,7 +256,7 @@ export function computeOrderReservationPlan(params: {
         unitPriceCLP: sku.salePriceCLP,
       });
     } else if (item.itemType === 'pack') {
-      const pack = allPacks.find((p) => p.id === item.packId && p.active);
+      const pack = item.packId ? packById.get(item.packId) : undefined;
       if (!pack) throw new DomainError('Pack no encontrado o inactivo.', 404);
       if (!pack.rules || pack.rules.length === 0) {
         throw new DomainError(`El pack ${pack.name} no tiene reglas configuradas.`, 400);
@@ -261,7 +270,7 @@ export function computeOrderReservationPlan(params: {
         for (const rule of pack.rules) {
           const needed = rule.requiredQty * item.quantity;
           if (rule.ruleType === 'sku' && rule.skuId) {
-            const sku = allSkus.find((s) => s.id === rule.skuId && s.active);
+            const sku = skuById.get(rule.skuId);
             if (!sku) throw new DomainError('SKU fijo del pack no encontrado o inactivo.', 404);
             const avail = availMap.get(sku.id) ?? 0;
             if (avail < needed) {
@@ -326,7 +335,7 @@ export function computeOrderReservationPlan(params: {
           );
           if (!explicitlyProvided) {
             const needed = rule.requiredQty * item.quantity;
-            const sku = allSkus.find((s) => s.id === rule.skuId && s.active);
+            const sku = skuById.get(rule.skuId);
             if (!sku) throw new DomainError('SKU fijo del pack no encontrado.', 404);
             const avail = availMap.get(sku.id) ?? 0;
             if (avail < needed) {
@@ -357,7 +366,7 @@ export function computeOrderReservationPlan(params: {
           if (!Number.isInteger(sel.quantity) || sel.quantity <= 0) {
             throw new DomainError('Cada sabor seleccionado debe tener una cantidad entera positiva.', 400);
           }
-          const sku = allSkus.find((s) => s.id === sel.skuId && s.active);
+          const sku = skuById.get(sel.skuId);
           if (!sku) {
             throw new DomainError('Uno de los SKUs seleccionados no existe o está inactivo.', 404);
           }
@@ -436,10 +445,9 @@ export function computeOrderReservationPlan(params: {
 
   const skuAllocations: Array<{ skuId: string; qty: number; unitCostCLP: number }> = [];
   const movements: StockMovementRecord[] = [];
-  const skuMap = new Map(allSkus.map((s) => [s.id, s]));
 
   for (const [skuId, qty] of skuDemand.entries()) {
-    const sku = skuMap.get(skuId)!;
+    const sku = skuById.get(skuId)!;
     skuAllocations.push({ skuId, qty, unitCostCLP: sku.unitCostCLP });
     movements.push({
       id: `mov-${crypto.randomUUID().slice(0, 8)}`,
@@ -485,6 +493,391 @@ function totalItemsCheck(selections: OrderItemSelectionRecord[]) {
   if (selections.length === 0) {
     throw new DomainError('El pack debe incluir al menos un SKU asignado.', 400);
   }
+}
+
+export interface POSItemInput extends ReserveOrderItemInput {
+  unitPriceCLP?: number;
+}
+
+export interface CreatePOSSaleInput {
+  documentType?: POSDocumentType;
+  paymentMethod: POSPaymentMethod;
+  customerName?: string;
+  discountCLP?: number;
+  amountPaidCLP?: number;
+  notes?: string;
+  items: POSItemInput[];
+}
+
+const VALID_POS_DOCUMENTS: POSDocumentType[] = ['boleta', 'comprobante_interno'];
+const VALID_POS_PAYMENTS: POSPaymentMethod[] = ['efectivo', 'tarjeta', 'transferencia', 'webpay'];
+const POS_PAYMENT_LABELS: Record<POSPaymentMethod, string> = {
+  efectivo: 'Efectivo',
+  tarjeta: 'Tarjeta',
+  transferencia: 'Transferencia',
+  webpay: 'Webpay',
+};
+
+function resolveEffectivePOSUnitPrice(
+  catalogPriceCLP: number,
+  requestedPrice: unknown,
+  actorRole: 'admin' | 'operador'
+): number {
+  if (requestedPrice === undefined || requestedPrice === null || requestedPrice === '') {
+    return catalogPriceCLP;
+  }
+  const parsed = Math.round(Number(requestedPrice));
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10_000_000) {
+    throw new DomainError('El precio unitario debe ser un monto válido mayor o igual a $0.', 400);
+  }
+  if (parsed !== catalogPriceCLP && actorRole !== 'admin') {
+    throw new DomainError(
+      'Solo usuarios con rol admin pueden modificar precios en el Punto de Venta.',
+      403
+    );
+  }
+  return parsed;
+}
+
+export function computePOSSalePlan(params: {
+  allSkus: SKURecord[];
+  allPacks: PackRecord[];
+  input: CreatePOSSaleInput;
+  nextSequenceNumber: number;
+  actorEmail?: string;
+  actorRole?: 'admin' | 'operador';
+  nowIso?: string;
+}): {
+  sale: POSSaleRecord;
+  skuDemand: Map<string, number>;
+  movements: StockMovementRecord[];
+} {
+  const { allSkus, allPacks, input, nextSequenceNumber } = params;
+  const actorRole: 'admin' | 'operador' = params.actorRole === 'admin' ? 'admin' : 'operador';
+
+  if (!Array.isArray(input.items) || input.items.length === 0) {
+    throw new DomainError('Agrega al menos un producto o pack para cobrar.', 400);
+  }
+  if (input.items.length > 100) {
+    throw new DomainError('La venta POS admite hasta 100 líneas por ticket.', 400);
+  }
+
+  const documentType: POSDocumentType = input.documentType || 'boleta';
+  if (!VALID_POS_DOCUMENTS.includes(documentType)) {
+    throw new DomainError('Tipo de documento inválido.', 400);
+  }
+  if (!VALID_POS_PAYMENTS.includes(input.paymentMethod)) {
+    throw new DomainError('Medio de pago POS inválido.', 400);
+  }
+
+  const skuById = new Map<string, SKURecord>();
+  const availMap = new Map<string, number>();
+  for (const s of allSkus) {
+    if (s.active) {
+      skuById.set(s.id, s);
+      availMap.set(s.id, s.stockFisico - s.stockReservadoOnline - s.stockEnFeria);
+    }
+  }
+  const packById = new Map<string, PackRecord>();
+  for (const p of allPacks) {
+    if (p.active) packById.set(p.id, p);
+  }
+
+  const fefoSkus = Array.from(skuById.values()).sort(
+    (a, b) => a.expiresAt.localeCompare(b.expiresAt) || a.id.localeCompare(b.id)
+  );
+
+  const skuDemand = new Map<string, number>();
+  const saleItems: OrderItemRecord[] = [];
+  let subtotalCLP = 0;
+
+  for (const item of input.items) {
+    if (!Number.isInteger(item.quantity) || item.quantity <= 0) {
+      throw new DomainError('La cantidad debe ser un entero mayor a 0.', 400);
+    }
+
+    if (item.itemType === 'sku') {
+      const sku = item.skuId ? skuById.get(item.skuId) : undefined;
+      if (!sku) throw new DomainError('SKU no encontrado o inactivo.', 404);
+      const avail = availMap.get(sku.id) ?? 0;
+      if (avail < item.quantity) {
+        throw new DomainError(
+          `Stock insuficiente para ${sku.brand} ${sku.name} ${sku.flavor} (${sku.weightGrams}g): disponible ${avail}, solicitado ${item.quantity}.`,
+          409
+        );
+      }
+      availMap.set(sku.id, avail - item.quantity);
+      skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + item.quantity);
+      const unitPriceCLP = resolveEffectivePOSUnitPrice(
+        sku.salePriceCLP,
+        item.unitPriceCLP,
+        actorRole
+      );
+      subtotalCLP += unitPriceCLP * item.quantity;
+      saleItems.push({
+        id: `psi-${crypto.randomUUID().slice(0, 8)}`,
+        itemType: 'sku',
+        skuId: sku.id,
+        itemName: `${sku.brand} ${sku.name} ${sku.flavor} ${sku.weightGrams}g`,
+        quantity: item.quantity,
+        unitPriceCLP,
+      });
+    } else if (item.itemType === 'pack') {
+      const pack = item.packId ? packById.get(item.packId) : undefined;
+      if (!pack) throw new DomainError('Pack no encontrado o inactivo.', 404);
+      if (!pack.rules || pack.rules.length === 0) {
+        throw new DomainError(`El pack ${pack.name} no tiene reglas configuradas.`, 400);
+      }
+
+      const selections: OrderItemSelectionRecord[] = [];
+      const hasExplicit = Boolean(item.selections && item.selections.length > 0);
+      const useAutoFill = Boolean(item.autoFill) || !hasExplicit;
+
+      if (useAutoFill) {
+        for (const rule of pack.rules) {
+          const needed = rule.requiredQty * item.quantity;
+          if (rule.ruleType === 'sku' && rule.skuId) {
+            const sku = skuById.get(rule.skuId);
+            if (!sku) throw new DomainError('SKU fijo del pack no encontrado o inactivo.', 404);
+            const avail = availMap.get(sku.id) ?? 0;
+            if (avail < needed) {
+              throw new DomainError(
+                `Stock insuficiente para ${sku.brand} ${sku.name} ${sku.flavor} (${sku.weightGrams}g): disponible ${avail}, requerido ${needed}.`,
+                409
+              );
+            }
+            availMap.set(sku.id, avail - needed);
+            skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + needed);
+            selections.push({
+              id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+              ruleId: rule.id,
+              skuId: sku.id,
+              skuCode: sku.skuCode,
+              brand: sku.brand,
+              name: sku.name,
+              flavor: sku.flavor,
+              weightGrams: sku.weightGrams,
+              quantity: needed,
+              expiresAt: sku.expiresAt,
+            });
+          } else {
+            let remaining = needed;
+            for (const cand of fefoSkus) {
+              if (remaining === 0) break;
+              if (!matchesPackRule(cand, rule)) continue;
+              const avail = availMap.get(cand.id) ?? 0;
+              if (avail <= 0) continue;
+              const take = Math.min(avail, remaining);
+              availMap.set(cand.id, avail - take);
+              remaining -= take;
+              skuDemand.set(cand.id, (skuDemand.get(cand.id) ?? 0) + take);
+              selections.push({
+                id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+                ruleId: rule.id,
+                skuId: cand.id,
+                skuCode: cand.skuCode,
+                brand: cand.brand,
+                name: cand.name,
+                flavor: cand.flavor,
+                weightGrams: cand.weightGrams,
+                quantity: take,
+                expiresAt: cand.expiresAt,
+              });
+            }
+            if (remaining > 0) {
+              throw new DomainError(
+                `Stock insuficiente para surtido FEFO de grupo "${getRuleDisplayName(rule)}": faltan ${remaining} u.`,
+                409
+              );
+            }
+          }
+        }
+      } else {
+        const ruleTotals = new Map<string, number>();
+
+        for (const rule of pack.rules) {
+          if (rule.ruleType !== 'sku' || !rule.skuId) continue;
+          const explicitlyProvided = item.selections!.some(
+            (s) => (s.ruleId && s.ruleId === rule.id) || s.skuId === rule.skuId
+          );
+          if (!explicitlyProvided) {
+            const needed = rule.requiredQty * item.quantity;
+            const sku = skuById.get(rule.skuId);
+            if (!sku) throw new DomainError('SKU fijo del pack no encontrado.', 404);
+            const avail = availMap.get(sku.id) ?? 0;
+            if (avail < needed) {
+              throw new DomainError(
+                `Stock insuficiente para SKU fijo ${sku.brand} ${sku.flavor} (${sku.weightGrams}g).`,
+                409
+              );
+            }
+            availMap.set(sku.id, avail - needed);
+            skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + needed);
+            ruleTotals.set(rule.id, needed);
+            selections.push({
+              id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+              ruleId: rule.id,
+              skuId: sku.id,
+              skuCode: sku.skuCode,
+              brand: sku.brand,
+              name: sku.name,
+              flavor: sku.flavor,
+              weightGrams: sku.weightGrams,
+              quantity: needed,
+              expiresAt: sku.expiresAt,
+            });
+          }
+        }
+
+        for (const sel of item.selections!) {
+          if (!Number.isInteger(sel.quantity) || sel.quantity <= 0) {
+            throw new DomainError('Cada sabor seleccionado debe tener una cantidad entera positiva.', 400);
+          }
+          const sku = skuById.get(sel.skuId);
+          if (!sku) {
+            throw new DomainError('Uno de los SKUs seleccionados no existe o está inactivo.', 404);
+          }
+          const matchedRule = pack.rules.find((r) => {
+            if (sel.ruleId && r.id !== sel.ruleId) return false;
+            return matchesPackRule(sku, r);
+          });
+          if (!matchedRule) {
+            throw new DomainError(
+              `El producto ${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g) no corresponde a ninguna regla del pack.`,
+              400
+            );
+          }
+          const avail = availMap.get(sku.id) ?? 0;
+          if (avail < sel.quantity) {
+            throw new DomainError(
+              `Stock insuficiente para ${sku.brand} ${sku.name} (${sku.flavor}): disponible ${avail}, solicitado ${sel.quantity}.`,
+              409
+            );
+          }
+          availMap.set(sku.id, avail - sel.quantity);
+          skuDemand.set(sku.id, (skuDemand.get(sku.id) ?? 0) + sel.quantity);
+          ruleTotals.set(matchedRule.id, (ruleTotals.get(matchedRule.id) ?? 0) + sel.quantity);
+          selections.push({
+            id: `sel-${crypto.randomUUID().slice(0, 8)}`,
+            ruleId: matchedRule.id,
+            skuId: sku.id,
+            skuCode: sku.skuCode,
+            brand: sku.brand,
+            name: sku.name,
+            flavor: sku.flavor,
+            weightGrams: sku.weightGrams,
+            quantity: sel.quantity,
+            expiresAt: sku.expiresAt,
+          });
+        }
+
+        for (const rule of pack.rules) {
+          const expected = rule.requiredQty * item.quantity;
+          const actual = ruleTotals.get(rule.id) ?? 0;
+          if (actual !== expected) {
+            throw new DomainError(
+              `El grupo "${getRuleDisplayName(rule)}" exige exactamente ${expected} unidades (recibidas: ${actual}).`,
+              400
+            );
+          }
+        }
+      }
+
+      totalItemsCheck(selections);
+      const unitPriceCLP = resolveEffectivePOSUnitPrice(
+        pack.salePriceCLP,
+        item.unitPriceCLP,
+        actorRole
+      );
+      subtotalCLP += unitPriceCLP * item.quantity;
+      saleItems.push({
+        id: `psi-${crypto.randomUUID().slice(0, 8)}`,
+        itemType: 'pack',
+        packId: pack.id,
+        itemName: pack.name,
+        quantity: item.quantity,
+        unitPriceCLP,
+        autoFill: useAutoFill,
+        selections,
+      });
+    } else {
+      throw new DomainError('Tipo de ítem inválido.', 400);
+    }
+  }
+
+  const rawDiscount = input.discountCLP ?? 0;
+  const discountCLP = Math.round(Number(rawDiscount));
+  if (!Number.isFinite(discountCLP) || discountCLP < 0 || discountCLP > subtotalCLP) {
+    throw new DomainError('El descuento debe estar entre $0 y el subtotal de la venta.', 400);
+  }
+
+  const totalCLP = subtotalCLP - discountCLP;
+  let amountPaidCLP = totalCLP;
+  let changeCLP = 0;
+
+  if (input.paymentMethod === 'efectivo') {
+    const providedPaid =
+      input.amountPaidCLP === undefined || input.amountPaidCLP === null
+        ? totalCLP
+        : Math.round(Number(input.amountPaidCLP));
+    if (!Number.isFinite(providedPaid) || providedPaid < totalCLP) {
+      throw new DomainError(
+        `El monto pagado en efectivo ($${providedPaid}) es menor al total ($${totalCLP}).`,
+        400
+      );
+    }
+    amountPaidCLP = providedPaid;
+    changeCLP = providedPaid - totalCLP;
+  }
+
+  const nowDate = params.nowIso ? new Date(params.nowIso) : new Date();
+  const nowIso = nowDate.toISOString();
+  const saleId = `pos-${crypto.randomUUID().slice(0, 8)}`;
+  const saleNumber = `POS-${nowDate.getFullYear()}-${String(nextSequenceNumber).padStart(4, '0')}`;
+  const actorEmail = (params.actorEmail || '').trim();
+  const paymentLabel = POS_PAYMENT_LABELS[input.paymentMethod];
+
+  const skuAllocations: Array<{ skuId: string; qty: number; unitCostCLP: number }> = [];
+  const movements: StockMovementRecord[] = [];
+
+  for (const [skuId, qty] of skuDemand.entries()) {
+    const sku = skuById.get(skuId)!;
+    skuAllocations.push({ skuId, qty, unitCostCLP: sku.unitCostCLP });
+    movements.push({
+      id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+      skuId: sku.id,
+      skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+      movementType: 'pos_sale',
+      deltaFisico: -qty,
+      deltaOnline: 0,
+      deltaFeria: 0,
+      referenceId: saleId,
+      actorEmail,
+      note: `Venta POS ${saleNumber} · ${paymentLabel}`,
+      createdAt: nowIso,
+    });
+  }
+
+  const sale: POSSaleRecord = {
+    id: saleId,
+    saleNumber,
+    documentType,
+    paymentMethod: input.paymentMethod,
+    customerName: input.customerName?.trim().slice(0, 120) || 'Cliente Presencial',
+    subtotalCLP,
+    discountCLP,
+    totalCLP,
+    amountPaidCLP,
+    changeCLP,
+    notes: input.notes?.trim().slice(0, 300) || '',
+    status: 'completada',
+    cashierEmail: actorEmail,
+    items: saleItems,
+    skuAllocations,
+    createdAt: nowIso,
+  };
+
+  return { sale, skuDemand, movements };
 }
 
 let seedInitPromise: Promise<void> | null = null;
@@ -775,19 +1168,28 @@ async function runSeedIfNeeded(): Promise<void> {
   }
 }
 
+const SETTINGS_CACHE_TTL_MS = 30_000;
+let cachedSettings: { value: SystemSettings; expiresAtMs: number } | null = null;
+
 export async function getSettings(): Promise<SystemSettings> {
+  if (cachedSettings && cachedSettings.expiresAtMs > Date.now()) {
+    return cachedSettings.value;
+  }
   await ensureDatabaseSeeded();
   try {
     const [row] = await db.select().from(systemSettings).where(eq(systemSettings.id, 1));
-    if (!row) return defaultSystemSettings();
-    return {
-      reserveExpirationMinutes: row.reserveExpirationMinutes,
-      globalMinStockThreshold: row.globalMinStockThreshold,
-      expirationAlertDays: row.expirationAlertDays,
-      targetMarginPct: row.targetMarginPct,
-      defaultShippingCostCLP: row.defaultShippingCostCLP,
-      sessionDurationHours: row.sessionDurationHours,
-    };
+    const value: SystemSettings = row
+      ? {
+          reserveExpirationMinutes: row.reserveExpirationMinutes,
+          globalMinStockThreshold: row.globalMinStockThreshold,
+          expirationAlertDays: row.expirationAlertDays,
+          targetMarginPct: row.targetMarginPct,
+          defaultShippingCostCLP: row.defaultShippingCostCLP,
+          sessionDurationHours: row.sessionDurationHours,
+        }
+      : defaultSystemSettings();
+    cachedSettings = { value, expiresAtMs: Date.now() + SETTINGS_CACHE_TTL_MS };
+    return value;
   } catch (error) {
     console.error('Database query failed (getSettings):', error);
     throw new Error('No se pudieron cargar los parámetros del sistema.', { cause: error });
@@ -797,31 +1199,31 @@ export async function getSettings(): Promise<SystemSettings> {
 export async function updateSettings(patch: Partial<SystemSettings>): Promise<SystemSettings> {
   await ensureDatabaseSeeded();
   try {
-    return await db.transaction(async (tx) => {
+    const updated = await db.transaction(async (tx) => {
       const [cur] = await tx.select().from(systemSettings).where(eq(systemSettings.id, 1)).for('update');
       const next = {
         reserveExpirationMinutes:
-          typeof patch.reserveExpirationMinutes === 'number'
+          typeof patch.reserveExpirationMinutes === 'number' && Number.isFinite(patch.reserveExpirationMinutes)
             ? Math.max(5, Math.min(1440, Math.round(patch.reserveExpirationMinutes)))
             : cur?.reserveExpirationMinutes ?? 30,
         globalMinStockThreshold:
-          typeof patch.globalMinStockThreshold === 'number'
+          typeof patch.globalMinStockThreshold === 'number' && Number.isFinite(patch.globalMinStockThreshold)
             ? Math.max(0, Math.round(patch.globalMinStockThreshold))
             : cur?.globalMinStockThreshold ?? 25,
         expirationAlertDays:
-          typeof patch.expirationAlertDays === 'number'
+          typeof patch.expirationAlertDays === 'number' && Number.isFinite(patch.expirationAlertDays)
             ? Math.max(1, Math.min(365, Math.round(patch.expirationAlertDays)))
             : cur?.expirationAlertDays ?? 30,
         targetMarginPct:
-          typeof patch.targetMarginPct === 'number'
+          typeof patch.targetMarginPct === 'number' && Number.isFinite(patch.targetMarginPct)
             ? Math.max(0, Math.min(95, Number(patch.targetMarginPct.toFixed(1))))
             : cur?.targetMarginPct ?? 42,
         defaultShippingCostCLP:
-          typeof patch.defaultShippingCostCLP === 'number'
+          typeof patch.defaultShippingCostCLP === 'number' && Number.isFinite(patch.defaultShippingCostCLP)
             ? Math.max(0, Math.round(patch.defaultShippingCostCLP))
             : cur?.defaultShippingCostCLP ?? 4990,
         sessionDurationHours:
-          typeof patch.sessionDurationHours === 'number'
+          typeof patch.sessionDurationHours === 'number' && Number.isFinite(patch.sessionDurationHours)
             ? Math.max(1, Math.min(168, Math.round(patch.sessionDurationHours)))
             : cur?.sessionDurationHours ?? 12,
         updatedAt: new Date(),
@@ -844,6 +1246,8 @@ export async function updateSettings(patch: Partial<SystemSettings>): Promise<Sy
         sessionDurationHours: next.sessionDurationHours,
       };
     });
+    cachedSettings = { value: updated, expiresAtMs: Date.now() + SETTINGS_CACHE_TTL_MS };
+    return updated;
   } catch (error) {
     console.error('Database mutation failed (updateSettings):', error);
     throw new Error('No se pudieron guardar los parámetros.', { cause: error });
@@ -874,7 +1278,10 @@ export async function createSKU(body: Partial<SKURecord>, actorEmail = ''): Prom
   try {
     return await db.transaction(async (tx) => {
       const cleanCode = body.skuCode!.trim().toUpperCase();
-      const existing = await tx.select().from(skus).where(eq(skus.active, true));
+      const existing = await tx
+        .select({ skuCode: skus.skuCode })
+        .from(skus)
+        .where(eq(skus.active, true));
       if (existing.some((s) => s.skuCode.toLowerCase() === cleanCode.toLowerCase())) {
         throw new DomainError('Ya existe un SKU activo con ese código.', 409);
       }
@@ -1640,7 +2047,10 @@ export async function createPack(input: {
 
   try {
     return await db.transaction(async (tx) => {
-      const existingPacks = await tx.select().from(packs).where(eq(packs.active, true));
+      const existingPacks = await tx
+        .select({ packCode: packs.packCode })
+        .from(packs)
+        .where(eq(packs.active, true));
       if (existingPacks.some((p) => p.packCode.toLowerCase() === input.packCode!.trim().toLowerCase())) {
         throw new DomainError('Ya existe un pack activo con ese código.', 409);
       }
@@ -1842,21 +2252,25 @@ export async function releaseExpiredReservations(): Promise<number> {
       );
       if (expired.length === 0) return 0;
 
-      const allSkuRows = await tx.select().from(skus).for('update');
-      const skuMap = new Map(allSkuRows.map((s) => [s.id, s]));
+      const expiredSkuIds = Array.from(
+        new Set(expired.flatMap((ord) => ord.skuAllocations.map((a) => a.skuId)))
+      );
+      const lockedSkuRows =
+        expiredSkuIds.length > 0
+          ? await tx.select().from(skus).where(inArray(skus.id, expiredSkuIds)).for('update')
+          : [];
+      const skuMap = new Map(lockedSkuRows.map((s) => [s.id, s]));
+      const touchedSkuIds = new Set<string>();
+      const movementsToInsert: Array<typeof stockMovements.$inferInsert> = [];
 
       for (const ord of expired) {
         for (const alloc of ord.skuAllocations) {
           const sku = skuMap.get(alloc.skuId);
           if (!sku) continue;
-          const nextReserved = Math.max(0, sku.stockReservadoOnline - alloc.qty);
-          sku.stockReservadoOnline = nextReserved;
-          await tx
-            .update(skus)
-            .set({ stockReservadoOnline: nextReserved, updatedAt: nowIso })
-            .where(eq(skus.id, sku.id));
+          sku.stockReservadoOnline = Math.max(0, sku.stockReservadoOnline - alloc.qty);
+          touchedSkuIds.add(sku.id);
 
-          await tx.insert(stockMovements).values({
+          movementsToInsert.push({
             id: `mov-${crypto.randomUUID().slice(0, 8)}`,
             skuId: sku.id,
             skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -1878,6 +2292,18 @@ export async function releaseExpiredReservations(): Promise<number> {
           .update(orders)
           .set({ status: 'cancelado', notes: nextNotes, updatedAt: nowIso })
           .where(eq(orders.id, ord.id));
+      }
+
+      for (const skuId of touchedSkuIds) {
+        const sku = skuMap.get(skuId)!;
+        await tx
+          .update(skus)
+          .set({ stockReservadoOnline: sku.stockReservadoOnline, updatedAt: nowIso })
+          .where(eq(skus.id, sku.id));
+      }
+
+      if (movementsToInsert.length > 0) {
+        await tx.insert(stockMovements).values(movementsToInsert);
       }
 
       return expired.length;
@@ -1903,8 +2329,12 @@ export async function createOrder(input: CreateOrderInput, actorEmail = ''): Pro
   await ensureDatabaseSeeded();
   try {
     return await db.transaction(async (tx) => {
-      const lockedSkus = await tx.select().from(skus).where(eq(skus.active, true)).for('update');
-      const packRows = await tx.select().from(packs).where(eq(packs.active, true));
+      const [lockedSkus, packRows, settingsRows, countRows] = await Promise.all([
+        tx.select().from(skus).where(eq(skus.active, true)).for('update'),
+        tx.select().from(packs).where(eq(packs.active, true)),
+        tx.select().from(systemSettings).where(eq(systemSettings.id, 1)),
+        tx.select({ total: count() }).from(orders),
+      ]);
       const ruleRows =
         packRows.length > 0
           ? await tx
@@ -1930,15 +2360,15 @@ export async function createOrder(input: CreateOrderInput, actorEmail = ''): Pro
         rules: rulesByPack.get(p.id) || [],
       }));
 
-      const [settingsRow] = await tx.select().from(systemSettings).where(eq(systemSettings.id, 1));
-      const existingOrders = await tx.select({ id: orders.id }).from(orders);
+      const settingsRow = settingsRows[0];
+      const existingOrderCount = Number(countRows[0]?.total ?? 0);
 
       const { order, skuDemand, movements } = computeOrderReservationPlan({
         allSkus: lockedSkus,
         allPacks: activePacks,
         input,
         defaultReserveMinutes: settingsRow?.reserveExpirationMinutes ?? 30,
-        nextSequenceNumber: existingOrders.length + 101,
+        nextSequenceNumber: existingOrderCount + 101,
       });
 
       const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
@@ -2044,6 +2474,7 @@ export async function confirmOrderPayment(
       const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
 
       const now = new Date().toISOString();
+      const movementsToInsert: Array<typeof stockMovements.$inferInsert> = [];
       for (const alloc of ord.skuAllocations) {
         const sku = skuMap.get(alloc.skuId);
         if (!sku) throw new DomainError('SKU del pedido no encontrado.', 404);
@@ -2056,7 +2487,7 @@ export async function confirmOrderPayment(
           })
           .where(eq(skus.id, sku.id));
 
-        await tx.insert(stockMovements).values({
+        movementsToInsert.push({
           id: `mov-${crypto.randomUUID().slice(0, 8)}`,
           skuId: sku.id,
           skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -2069,6 +2500,10 @@ export async function confirmOrderPayment(
           note: `Pago confirmado ${ord.orderNumber}`,
           createdAt: now,
         });
+      }
+
+      if (movementsToInsert.length > 0) {
+        await tx.insert(stockMovements).values(movementsToInsert);
       }
 
       const [updated] = await tx
@@ -2140,6 +2575,7 @@ export async function cancelOrder(orderId: string, actorEmail = ''): Promise<Ord
       const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
 
       const now = new Date().toISOString();
+      const movementsToInsert: Array<typeof stockMovements.$inferInsert> = [];
       for (const alloc of ord.skuAllocations) {
         const sku = skuMap.get(alloc.skuId);
         if (!sku) continue;
@@ -2151,7 +2587,7 @@ export async function cancelOrder(orderId: string, actorEmail = ''): Promise<Ord
               updatedAt: now,
             })
             .where(eq(skus.id, sku.id));
-          await tx.insert(stockMovements).values({
+          movementsToInsert.push({
             id: `mov-${crypto.randomUUID().slice(0, 8)}`,
             skuId: sku.id,
             skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -2172,7 +2608,7 @@ export async function cancelOrder(orderId: string, actorEmail = ''): Promise<Ord
               updatedAt: now,
             })
             .where(eq(skus.id, sku.id));
-          await tx.insert(stockMovements).values({
+          movementsToInsert.push({
             id: `mov-${crypto.randomUUID().slice(0, 8)}`,
             skuId: sku.id,
             skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -2186,6 +2622,10 @@ export async function cancelOrder(orderId: string, actorEmail = ''): Promise<Ord
             createdAt: now,
           });
         }
+      }
+
+      if (movementsToInsert.length > 0) {
+        await tx.insert(stockMovements).values(movementsToInsert);
       }
 
       const [updated] = await tx
@@ -2321,13 +2761,14 @@ export async function openFeriaSession(input: {
         };
       });
 
+      const movementsToInsert: Array<typeof stockMovements.$inferInsert> = [];
       for (const item of feriaItems) {
         const sku = skuMap.get(item.skuId)!;
         await tx
           .update(skus)
           .set({ stockEnFeria: sku.stockEnFeria, updatedAt: now })
           .where(eq(skus.id, sku.id));
-        await tx.insert(stockMovements).values({
+        movementsToInsert.push({
           id: `mov-${crypto.randomUUID().slice(0, 8)}`,
           skuId: sku.id,
           skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -2340,6 +2781,10 @@ export async function openFeriaSession(input: {
           note: `Carga a ${cleanLocation}`,
           createdAt: now,
         });
+      }
+
+      if (movementsToInsert.length > 0) {
+        await tx.insert(stockMovements).values(movementsToInsert);
       }
 
       const newSession: FeriaSessionRecord = {
@@ -2430,6 +2875,7 @@ export async function closeFeriaSession(input: {
         };
       });
 
+      const movementsToInsert: Array<typeof stockMovements.$inferInsert> = [];
       for (const item of updatedItems) {
         const sku = skuMap.get(item.skuId);
         if (!sku) continue;
@@ -2446,7 +2892,7 @@ export async function closeFeriaSession(input: {
           .where(eq(skus.id, sku.id));
 
         if (sold > 0) {
-          await tx.insert(stockMovements).values({
+          movementsToInsert.push({
             id: `mov-${crypto.randomUUID().slice(0, 8)}`,
             skuId: sku.id,
             skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -2461,7 +2907,7 @@ export async function closeFeriaSession(input: {
           });
         }
         if (leftover > 0) {
-          await tx.insert(stockMovements).values({
+          movementsToInsert.push({
             id: `mov-${crypto.randomUUID().slice(0, 8)}`,
             skuId: sku.id,
             skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
@@ -2475,6 +2921,10 @@ export async function closeFeriaSession(input: {
             createdAt: now,
           });
         }
+      }
+
+      if (movementsToInsert.length > 0) {
+        await tx.insert(stockMovements).values(movementsToInsert);
       }
 
       const [closed] = await tx
@@ -2538,6 +2988,202 @@ export async function listMovements(limit = 150): Promise<StockMovementRecord[]>
   }
 }
 
+function mapPOSSaleRow(row: typeof posSales.$inferSelect): POSSaleRecord {
+  return {
+    id: row.id,
+    saleNumber: row.saleNumber,
+    documentType: row.documentType as POSDocumentType,
+    paymentMethod: row.paymentMethod as POSPaymentMethod,
+    customerName: row.customerName,
+    subtotalCLP: row.subtotalCLP,
+    discountCLP: row.discountCLP,
+    totalCLP: row.totalCLP,
+    amountPaidCLP: row.amountPaidCLP,
+    changeCLP: row.changeCLP,
+    notes: row.notes,
+    status: row.status as POSSaleRecord['status'],
+    cashierEmail: row.cashierEmail,
+    items: row.items,
+    skuAllocations: row.skuAllocations,
+    createdAt: row.createdAt,
+  };
+}
+
+export async function listPOSSales(limit = 100): Promise<POSSaleRecord[]> {
+  await ensureDatabaseSeeded();
+  try {
+    const rows = await db
+      .select()
+      .from(posSales)
+      .orderBy(desc(posSales.createdAt))
+      .limit(Math.min(300, Math.max(10, limit)));
+    return rows.map(mapPOSSaleRow);
+  } catch (error) {
+    console.error('Database query failed (listPOSSales):', error);
+    throw new Error('No se pudo cargar el historial de ventas POS.', { cause: error });
+  }
+}
+
+export async function createPOSSale(
+  input: CreatePOSSaleInput,
+  actorEmail = '',
+  actorRole: 'admin' | 'operador' = 'operador'
+): Promise<POSSaleRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [lockedSkus, packRows, countRows] = await Promise.all([
+        tx.select().from(skus).where(eq(skus.active, true)).for('update'),
+        tx.select().from(packs).where(eq(packs.active, true)),
+        tx.select({ total: count() }).from(posSales),
+      ]);
+      const ruleRows =
+        packRows.length > 0
+          ? await tx
+              .select()
+              .from(packRules)
+              .where(
+                inArray(
+                  packRules.packId,
+                  packRows.map((p) => p.id)
+                )
+              )
+          : [];
+
+      const rulesByPack = new Map<string, PackRuleRecord[]>();
+      for (const r of ruleRows) {
+        const arr = rulesByPack.get(r.packId) || [];
+        arr.push(mapPackRuleRow(r));
+        rulesByPack.set(r.packId, arr);
+      }
+
+      const activePacks: PackRecord[] = packRows.map((p) => ({
+        ...p,
+        rules: rulesByPack.get(p.id) || [],
+      }));
+
+      const existingPosCount = Number(countRows[0]?.total ?? 0);
+      const { sale, skuDemand, movements } = computePOSSalePlan({
+        allSkus: lockedSkus,
+        allPacks: activePacks,
+        input,
+        nextSequenceNumber: existingPosCount + 1,
+        actorEmail,
+        actorRole,
+      });
+
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+      for (const [skuId, qty] of skuDemand.entries()) {
+        const sku = skuMap.get(skuId)!;
+        await tx
+          .update(skus)
+          .set({
+            stockFisico: sku.stockFisico - qty,
+            updatedAt: sale.createdAt,
+          })
+          .where(eq(skus.id, skuId));
+      }
+
+      await tx.insert(posSales).values({
+        id: sale.id,
+        saleNumber: sale.saleNumber,
+        documentType: sale.documentType,
+        paymentMethod: sale.paymentMethod,
+        customerName: sale.customerName,
+        subtotalCLP: sale.subtotalCLP,
+        discountCLP: sale.discountCLP,
+        totalCLP: sale.totalCLP,
+        amountPaidCLP: sale.amountPaidCLP,
+        changeCLP: sale.changeCLP,
+        notes: sale.notes,
+        status: sale.status,
+        cashierEmail: sale.cashierEmail,
+        items: sale.items,
+        skuAllocations: sale.skuAllocations,
+        createdAt: sale.createdAt,
+      });
+
+      if (movements.length > 0) {
+        await tx.insert(stockMovements).values(movements);
+      }
+
+      return sale;
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (createPOSSale):', error);
+    throw new Error('No se pudo registrar la venta en el punto de venta.', { cause: error });
+  }
+}
+
+export async function voidPOSSale(saleId: string, actorEmail = ''): Promise<POSSaleRecord> {
+  await ensureDatabaseSeeded();
+  try {
+    return await db.transaction(async (tx) => {
+      const [saleRow] = await tx
+        .select()
+        .from(posSales)
+        .where(eq(posSales.id, saleId))
+        .for('update');
+      if (!saleRow) throw new DomainError('Venta POS no encontrada.', 404);
+      if (saleRow.status === 'anulada') {
+        throw new DomainError('Esta venta POS ya fue anulada.', 409);
+      }
+
+      const skuIds = saleRow.skuAllocations.map((a) => a.skuId);
+      const lockedSkus =
+        skuIds.length > 0
+          ? await tx.select().from(skus).where(inArray(skus.id, skuIds)).for('update')
+          : [];
+      const skuMap = new Map(lockedSkus.map((s) => [s.id, s]));
+      const now = new Date().toISOString();
+      const movementsToInsert: Array<typeof stockMovements.$inferInsert> = [];
+
+      for (const alloc of saleRow.skuAllocations) {
+        const sku = skuMap.get(alloc.skuId);
+        if (!sku) continue;
+        await tx
+          .update(skus)
+          .set({
+            stockFisico: sku.stockFisico + alloc.qty,
+            updatedAt: now,
+          })
+          .where(eq(skus.id, sku.id));
+
+        movementsToInsert.push({
+          id: `mov-${crypto.randomUUID().slice(0, 8)}`,
+          skuId: sku.id,
+          skuName: `${sku.brand} ${sku.name} (${sku.flavor} ${sku.weightGrams}g)`,
+          movementType: 'pos_void',
+          deltaFisico: alloc.qty,
+          deltaOnline: 0,
+          deltaFeria: 0,
+          referenceId: saleRow.id,
+          actorEmail,
+          note: `Anulación venta POS ${saleRow.saleNumber}`,
+          createdAt: now,
+        });
+      }
+
+      if (movementsToInsert.length > 0) {
+        await tx.insert(stockMovements).values(movementsToInsert);
+      }
+
+      const [updated] = await tx
+        .update(posSales)
+        .set({ status: 'anulada' })
+        .where(eq(posSales.id, saleId))
+        .returning();
+
+      return mapPOSSaleRow(updated);
+    });
+  } catch (error) {
+    if (error instanceof DomainError) throw error;
+    console.error('Database mutation failed (voidPOSSale):', error);
+    throw new Error('No se pudo anular la venta POS.', { cause: error });
+  }
+}
+
 export async function resetDemoDataForProduction(
   mode: 'clear_activity' | 'wipe_all',
   zeroStock: boolean
@@ -2547,6 +3193,7 @@ export async function resetDemoDataForProduction(
     await db.transaction(async (tx) => {
       await tx.delete(stockMovements);
       await tx.delete(orders);
+      await tx.delete(posSales);
       await tx.delete(feriaSessions);
 
       if (mode === 'wipe_all') {
@@ -2567,6 +3214,7 @@ export async function resetDemoDataForProduction(
         .set({ seeded: true, updatedAt: new Date() })
         .where(eq(systemSettings.id, 1));
     });
+    cachedSettings = null;
   } catch (error) {
     console.error('Database mutation failed (resetDemoDataForProduction):', error);
     throw new Error('No se pudo reiniciar la bodega para producción.', { cause: error });
@@ -2577,10 +3225,11 @@ function computeDashboardMetricsFromSnapshot(input: {
   skuRows: SKURecord[];
   orderRows: OrderRecord[];
   feriaRows: FeriaSessionRecord[];
+  posRows?: POSSaleRecord[];
   settings: SystemSettings;
   params: { range: string; from: string; to: string };
 }) {
-  const { skuRows, orderRows, feriaRows, settings, params } = input;
+  const { skuRows, orderRows, feriaRows, posRows = [], settings, params } = input;
   const now = new Date();
   let fromMs = now.getTime() - 30 * 86400 * 1000;
   let toMs = now.getTime() + 86400 * 1000;
@@ -2720,6 +3369,29 @@ function computeDashboardMetricsFromSnapshot(input: {
       }
     }
 
+    let posRevenueCLP = 0;
+    let posCOGSCLP = 0;
+    let posSaleCount = 0;
+
+    for (const sale of posRows) {
+      if (sale.status !== 'completada') continue;
+      const ts = new Date(sale.createdAt).getTime();
+      if (ts < fromMs || ts > toMs) continue;
+      posSaleCount += 1;
+      posRevenueCLP += sale.totalCLP;
+
+      let saleUnits = 0;
+      for (const alloc of sale.skuAllocations) {
+        const unitCost = alloc.unitCostCLP || skuMap.get(alloc.skuId)?.unitCostCLP || 0;
+        posCOGSCLP += alloc.qty * unitCost;
+        saleUnits += alloc.qty;
+      }
+      for (const alloc of sale.skuAllocations) {
+        const approxRev = saleUnits > 0 ? Math.round((sale.totalCLP * alloc.qty) / saleUnits) : 0;
+        addSale(alloc.skuId, alloc.qty, approxRev, false);
+      }
+    }
+
     const salesRanking = Array.from(productSales.values()).sort((a, b) => b.totalUnits - a.totalUnits);
     const lowRotationSKUs = activeSkus
       .filter((s) => (productSales.get(s.id)?.totalUnits ?? 0) === 0 && s.stockFisico > 0)
@@ -2777,7 +3449,15 @@ function computeDashboardMetricsFromSnapshot(input: {
 
     const sales7dMap = new Map<
       string,
-      { date: string; label: string; onlineCLP: number; feriaCLP: number; totalCLP: number; operationsCount: number }
+      {
+        date: string;
+        label: string;
+        onlineCLP: number;
+        feriaCLP: number;
+        posCLP: number;
+        totalCLP: number;
+        operationsCount: number;
+      }
     >();
     const baseToday = new Date();
     baseToday.setHours(0, 0, 0, 0);
@@ -2793,6 +3473,7 @@ function computeDashboardMetricsFromSnapshot(input: {
         label: offset === 0 ? 'Hoy' : shortDay.charAt(0).toUpperCase() + shortDay.slice(1),
         onlineCLP: 0,
         feriaCLP: 0,
+        posCLP: 0,
         totalCLP: 0,
         operationsCount: 0,
       });
@@ -2825,6 +3506,17 @@ function computeDashboardMetricsFromSnapshot(input: {
       const rev = Math.max(0, sess.estimatedRevenueCLP || 0);
       bucket.feriaCLP += rev;
       bucket.totalCLP += rev;
+      bucket.operationsCount += 1;
+    }
+
+    for (const sale of posRows) {
+      if (sale.status !== 'completada') continue;
+      const dt = new Date(sale.createdAt);
+      if (Number.isNaN(dt.getTime())) continue;
+      const bucket = sales7dMap.get(toDateKey(dt));
+      if (!bucket) continue;
+      bucket.posCLP += sale.totalCLP;
+      bucket.totalCLP += sale.totalCLP;
       bucket.operationsCount += 1;
     }
 
@@ -2880,8 +3572,24 @@ function computeDashboardMetricsFromSnapshot(input: {
       }
     }
 
-    const monthlySalesTotalCLP = monthlyOnlineCLP + monthlyFeriaCLP;
-    const monthlyTotalCOGSCLP = monthlyOnlineCOGSCLP + monthlyFeriaCOGSCLP;
+    let monthlyPosCLP = 0;
+    let monthlyPosCOGSCLP = 0;
+    let monthlyPosCount = 0;
+
+    for (const sale of posRows) {
+      if (sale.status !== 'completada') continue;
+      const ts = new Date(sale.createdAt).getTime();
+      if (Number.isNaN(ts) || ts < monthStartMs) continue;
+      monthlyPosCount += 1;
+      monthlyPosCLP += sale.totalCLP;
+      for (const alloc of sale.skuAllocations) {
+        const unitCost = alloc.unitCostCLP || skuMap.get(alloc.skuId)?.unitCostCLP || 0;
+        monthlyPosCOGSCLP += alloc.qty * unitCost;
+      }
+    }
+
+    const monthlySalesTotalCLP = monthlyOnlineCLP + monthlyFeriaCLP + monthlyPosCLP;
+    const monthlyTotalCOGSCLP = monthlyOnlineCOGSCLP + monthlyFeriaCOGSCLP + monthlyPosCOGSCLP;
     const currentMarginSource: 'real' | 'proyectado' =
       monthlySalesTotalCLP > 0 ? 'real' : 'proyectado';
     const currentAverageMarginPct =
@@ -2910,10 +3618,18 @@ function computeDashboardMetricsFromSnapshot(input: {
         marginPct: feriaRevenueCLP > 0 ? ((feriaRevenueCLP - feriaCOGSCLP) * 100) / feriaRevenueCLP : 0,
         count: feriaSessionCount,
       },
+      posChannel: {
+        revenueCLP: posRevenueCLP,
+        cogsCLP: posCOGSCLP,
+        netMarginCLP: posRevenueCLP - posCOGSCLP,
+        marginPct: posRevenueCLP > 0 ? ((posRevenueCLP - posCOGSCLP) * 100) / posRevenueCLP : 0,
+        count: posSaleCount,
+      },
       salesHistory7d,
       monthlySalesTotalCLP,
       monthlyOrdersCount,
       monthlyFeriaCount,
+      monthlyPosCount,
       currentAverageMarginPct,
       currentMarginSource,
       activeOrdersCount,
@@ -2929,10 +3645,11 @@ function computeDashboardMetricsFromSnapshot(input: {
 export async function getDashboardMetrics(params: { range: string; from: string; to: string }) {
   await ensureDatabaseSeeded();
   try {
-    const [skuRows, orderRows, feriaRows, settings] = await Promise.all([
+    const [skuRows, orderRows, feriaRows, posRows, settings] = await Promise.all([
       db.select().from(skus).where(eq(skus.active, true)),
       db.select().from(orders),
       db.select().from(feriaSessions),
+      db.select().from(posSales),
       getSettings(),
     ]);
     return computeDashboardMetricsFromSnapshot({
@@ -2951,6 +3668,7 @@ export async function getDashboardMetrics(params: { range: string; from: string;
         closedAt: s.closedAt ?? undefined,
         items: s.items,
       })),
+      posRows: posRows.map(mapPOSSaleRow),
       settings,
       params,
     });
@@ -2963,7 +3681,7 @@ export async function getDashboardMetrics(params: { range: string; from: string;
 export async function getBootstrapData() {
   await ensureDatabaseSeeded();
   try {
-    const [skuRows, packRows, ruleRows, orderRows, feriaRows, movementRows, settingsRows] =
+    const [skuRows, packRows, ruleRows, orderRows, feriaRows, posRows, movementRows, settingsRows] =
       await Promise.all([
         db
           .select()
@@ -2974,6 +3692,7 @@ export async function getBootstrapData() {
         db.select().from(packRules),
         db.select().from(orders).orderBy(desc(orders.createdAt)),
         db.select().from(feriaSessions).orderBy(desc(feriaSessions.openedAt)),
+        db.select().from(posSales).orderBy(desc(posSales.createdAt)).limit(150),
         db.select().from(stockMovements).orderBy(desc(stockMovements.createdAt)).limit(150),
         db.select().from(systemSettings).where(eq(systemSettings.id, 1)),
       ]);
@@ -2989,6 +3708,7 @@ export async function getBootstrapData() {
           sessionDurationHours: settingsRow.sessionDurationHours,
         }
       : defaultSystemSettings();
+    cachedSettings = { value: settings, expiresAtMs: Date.now() + SETTINGS_CACHE_TTL_MS };
 
     const rulesByPack = new Map<string, PackRuleRecord[]>();
     for (const r of ruleRows) {
@@ -3009,6 +3729,7 @@ export async function getBootstrapData() {
     }));
 
     const mappedOrders = orderRows.map(mapOrderRow);
+    const mappedPosSales = posRows.map(mapPOSSaleRow);
     const mappedFeria: FeriaSessionRecord[] = feriaRows.map((s) => ({
       id: s.id,
       location: s.location,
@@ -3027,6 +3748,7 @@ export async function getBootstrapData() {
       skuRows,
       orderRows: mappedOrders,
       feriaRows: mappedFeria,
+      posRows: mappedPosSales,
       settings,
       params: { range: 'month', from: '', to: '' },
     });
@@ -3036,6 +3758,7 @@ export async function getBootstrapData() {
       packs: packRecords.map((p) => toPackView(p, skuRows)),
       orders: mappedOrders,
       feriaSessions: mappedFeria,
+      posSales: mappedPosSales,
       movements: movementRows.map((m) => ({
         id: m.id,
         skuId: m.skuId,

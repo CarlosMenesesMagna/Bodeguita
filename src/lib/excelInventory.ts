@@ -1,5 +1,4 @@
-import readExcelFile, { type CellValue } from 'read-excel-file/browser';
-import writeExcelFile from 'write-excel-file/browser';
+import type { CellValue } from 'read-excel-file/browser';
 import type { SKU, SystemSettings } from '../types';
 
 export type ExcelImportMode = 'upsert_add' | 'upsert_replace' | 'create_only';
@@ -316,6 +315,7 @@ export async function parseInventorySpreadsheetFile(file: File): Promise<ParsedS
     throw new Error('Formato no soportado. Sube un archivo Excel (.xlsx) o .csv.');
   }
 
+  const { default: readExcelFile } = await import('read-excel-file/browser');
   const rawSheets = await readExcelFile(file);
   const parsedSheets: ParsedSheetTable[] = [];
   for (const s of rawSheets) {
@@ -645,6 +645,7 @@ export async function downloadInventoryExcelTemplate(settings: SystemSettings): 
     ['Vencimiento', 'No', 'Formato YYYY-MM-DD o DD/MM/YYYY (ej. 2027-05-30 o 30/05/2027).'],
   ];
 
+  const { default: writeExcelFile } = await import('write-excel-file/browser');
   await writeExcelFile(
     [
       {
@@ -713,6 +714,7 @@ export async function exportInventoryToExcel(
     s.expiresAt,
   ]);
 
+  const { default: writeExcelFile } = await import('write-excel-file/browser');
   await writeExcelFile([header, ...dataRows], {
     sheet: 'Inventario',
     columns: [

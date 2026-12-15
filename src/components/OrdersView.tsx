@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Bot,
   Check,
@@ -104,6 +104,31 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     [selectedType, selectedId, packs]
   );
 
+  useEffect(() => {
+    if (!showCreateModal && !showBotDrawer) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (showCreateModal && !creating) setShowCreateModal(false);
+        else if (showBotDrawer) setShowBotDrawer(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showCreateModal, showBotDrawer, creating]);
+
+  useEffect(() => {
+    if (selectedType === 'pack') {
+      if (packs.length > 0 && !packs.some((p) => p.id === selectedId)) {
+        setSelectedId(packs[0].id);
+      } else if (packs.length === 0 && skus.length > 0) {
+        setSelectedType('sku');
+        setSelectedId(skus[0].id);
+      }
+    } else if (skus.length > 0 && !skus.some((s) => s.id === selectedId)) {
+      setSelectedId(skus[0].id);
+    }
+  }, [selectedType, selectedId, packs, skus]);
+
   const hasFlexibleRules = useMemo(
     () => Boolean(selectedPack?.resolvedRules.some((r) => r.ruleType !== 'sku')),
     [selectedPack]
@@ -205,9 +230,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
     if (order.status === 'pendiente_pago') {
       lines.push('Estado: Reserva temporal activa (pendiente de transferencia).');
     }
-    await navigator.clipboard.writeText(lines.join('\n'));
-    setCopiedOrderId(order.id);
-    setTimeout(() => setCopiedOrderId(null), 2000);
+    try {
+      await navigator.clipboard.writeText(lines.join('\n'));
+      setCopiedOrderId(order.id);
+      setTimeout(() => setCopiedOrderId(null), 2000);
+    } catch {
+      setActionError('No se pudo copiar al portapapeles en este navegador.');
+    }
   };
 
   const buildCurrentDraftItem = (): CartLineDraft | null => {
@@ -424,8 +453,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
   return (
     <div className="space-y-6">
       {/* Cabecera y Filtros */}
-      <div className="flex flex-col gap-4 rounded-xl border border-slate-200 bg-white p-4 sm:flex-row sm:items-center sm:justify-between sm:p-5">
-        <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1">
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:p-5 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1 min-w-0">
           {(
             [
               ['all', `Todos (${counts.all})`],
@@ -439,7 +468,7 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               key={key}
               type="button"
               onClick={() => setStatusFilter(key)}
-              className={`min-h-[38px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+              className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                 statusFilter === key
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-600 hover:text-slate-900'
@@ -450,13 +479,13 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
           ))}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center justify-end gap-2 shrink-0">
           <button
             type="button"
             onClick={() => setShowBotDrawer(true)}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 text-xs font-semibold text-slate-800 hover:bg-slate-50 whitespace-nowrap"
           >
-            <Bot className="h-4 w-4 text-emerald-600" />
+            <Bot className="h-4 w-4 text-emerald-600 shrink-0" />
             <span>Simular Bot API</span>
           </button>
           <button
@@ -473,9 +502,9 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
               setCreateError(null);
               setShowCreateModal(true);
             }}
-            className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 whitespace-nowrap"
+            className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-700 whitespace-nowrap"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             <span>Nueva Reserva</span>
           </button>
         </div>
@@ -612,8 +641,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex flex-col items-stretch justify-between gap-3 border-t border-slate-100 pt-3 lg:w-56 lg:items-end lg:border-t-0 lg:pt-0">
-                    <div className="space-y-0.5 text-left lg:text-right">
+                  <div className="flex flex-col items-stretch justify-between gap-3 border-t border-slate-100 pt-3 lg:w-64 lg:shrink-0 lg:items-end lg:border-t-0 lg:border-l lg:border-slate-100 lg:pl-5 lg:pt-0">
+                    <div className="space-y-0.5 text-left lg:text-right w-full">
                       {order.shippingCostCLP > 0 && (
                         <div className="font-mono text-[11px] text-slate-500 tabular-nums">
                           Envío: {formatCLP(order.shippingCostCLP)}
@@ -630,16 +659,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2 lg:justify-end">
+                    <div className="flex w-full flex-wrap items-center gap-2 lg:flex-col lg:items-stretch">
                       <button
                         type="button"
                         onClick={() => void handleCopyWhatsAppSummary(order)}
-                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                        className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                       >
                         {copiedOrderId === order.id ? (
-                          <Check className="h-3.5 w-3.5 text-emerald-600" />
+                          <Check className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
                         ) : (
-                          <Copy className="h-3.5 w-3.5 text-slate-500" />
+                          <Copy className="h-3.5 w-3.5 text-slate-500 shrink-0" />
                         )}
                         <span>{copiedOrderId === order.id ? 'Copiado' : 'Copiar WhatsApp'}</span>
                       </button>
@@ -654,18 +683,18 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                                 paymentProofRef: order.paymentProofRef || 'VALIDADO-OPERADORA',
                               })
                             }
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                            className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 whitespace-nowrap"
                           >
-                            <CheckCircle2 className="h-4 w-4" />
+                            <CheckCircle2 className="h-4 w-4 shrink-0" />
                             <span>Confirmar Pago</span>
                           </button>
                           <button
                             type="button"
                             disabled={busyId === order.id}
                             onClick={() => void runOrderAction(order.id, 'cancel')}
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60"
+                            className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 disabled:opacity-60 whitespace-nowrap"
                           >
-                            <XCircle className="h-4 w-4" />
+                            <XCircle className="h-4 w-4 shrink-0" />
                             <span>Liberar Reserva</span>
                           </button>
                         </>
@@ -677,16 +706,16 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                             type="button"
                             disabled={busyId === order.id}
                             onClick={() => void runOrderAction(order.id, 'dispatch')}
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                            className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 whitespace-nowrap"
                           >
-                            <Truck className="h-4 w-4" />
+                            <Truck className="h-4 w-4 shrink-0" />
                             <span>Marcar Despachado</span>
                           </button>
                           <button
                             type="button"
                             disabled={busyId === order.id}
                             onClick={() => void runOrderAction(order.id, 'cancel')}
-                            className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                            className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 whitespace-nowrap"
                           >
                             <span>Anular</span>
                           </button>
@@ -694,8 +723,8 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
                       )}
 
                       {order.status === 'despachado' && (
-                        <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-                          <PackageCheck className="h-4 w-4" />
+                        <span className="inline-flex items-center justify-start lg:justify-end gap-1.5 text-xs font-medium text-emerald-700">
+                          <PackageCheck className="h-4 w-4 shrink-0" />
                           <span>Despachado {formatDateTime(order.dispatchedAt)}</span>
                         </span>
                       )}
@@ -710,8 +739,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
       {/* Modal Nueva Reserva Multi-Ítem */}
       {showCreateModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6">
+        <div
+          onClick={() => !creating && setShowCreateModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6"
+          >
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">Nueva reserva online (Carrito)</h3>
@@ -1025,8 +1060,14 @@ export const OrdersView: React.FC<OrdersViewProps> = ({
 
       {/* Modal Simulador API Bot WhatsApp */}
       {showBotDrawer && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6">
+        <div
+          onClick={() => setShowBotDrawer(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-6"
+          >
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">

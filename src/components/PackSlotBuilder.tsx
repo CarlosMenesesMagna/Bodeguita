@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Minus, Plus, RotateCcw, Search, Sparkles } from 'lucide-react';
+import { CheckCircle2, Minus, Plus, RotateCcw, Search, Sparkles, X } from 'lucide-react';
 import { formatShortDate } from '../lib/format';
 import type { Pack, PackRule } from '../types';
 
@@ -299,21 +299,31 @@ export const PackSlotBuilder: React.FC<PackSlotBuilderProps> = ({
                       onChange={(e) =>
                         setGroupSearch({ ...groupSearch, [rule.id]: e.target.value })
                       }
-                      className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white pl-8 pr-2.5 text-xs focus:border-emerald-600 focus:outline-none"
+                      className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white pl-8 pr-8 text-xs focus:border-emerald-600 focus:outline-none"
                     />
+                    {groupSearch[rule.id] && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupSearch({ ...groupSearch, [rule.id]: '' })}
+                        className="absolute right-2 top-1/2 inline-flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                        aria-label="Limpiar búsqueda de sabores"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
 
                   {brandsInGroup.length > 1 && (
-                    <div className="flex flex-wrap items-center gap-1">
+                    <div className="inline-flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1">
                       <button
                         type="button"
                         onClick={() =>
                           setGroupBrandFilter({ ...groupBrandFilter, [rule.id]: 'all' })
                         }
-                        className={`min-h-[36px] rounded-md px-2.5 text-[11px] font-semibold ${
+                        className={`h-8 rounded-md px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap ${
                           activeBrand === 'all'
-                            ? 'bg-slate-900 text-white'
-                            : 'border border-slate-200 bg-white text-slate-600'
+                            ? 'bg-white text-slate-900 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
                         Todas
@@ -327,10 +337,10 @@ export const PackSlotBuilder: React.FC<PackSlotBuilderProps> = ({
                             onClick={() =>
                               setGroupBrandFilter({ ...groupBrandFilter, [rule.id]: b })
                             }
-                            className={`min-h-[36px] rounded-md px-2.5 text-[11px] font-semibold ${
+                            className={`h-8 rounded-md px-2.5 text-[11px] font-semibold transition-colors whitespace-nowrap tabular-nums ${
                               activeBrand === b
-                                ? 'bg-emerald-700 text-white'
-                                : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                                ? 'bg-white text-emerald-700 shadow-xs'
+                                : 'text-slate-600 hover:text-slate-900'
                             }`}
                           >
                             {b}
@@ -410,7 +420,7 @@ export const PackSlotBuilder: React.FC<PackSlotBuilderProps> = ({
                               max={maxForSku}
                               value={val}
                               onChange={(e) => setQty(parseInt(e.target.value, 10) || 0)}
-                              className="h-10 w-14 rounded-md border border-slate-300 text-center font-mono text-xs font-semibold"
+                              className="h-10 w-14 rounded-md border border-slate-300 text-center font-mono text-xs font-semibold tabular-nums"
                               aria-label={`Cantidad ${sku.brand} ${sku.flavor}`}
                             />
                             <button

@@ -2,11 +2,13 @@ import assert from 'node:assert/strict';
 import 'dotenv/config';
 import {
   computeOrderReservationPlan,
+  computePOSSalePlan,
   DomainError,
   getDashboardMetrics,
   getSettings,
   listActiveSKUs,
   listPackViews,
+  listPOSSales,
   matchesPackRule,
   planBulkSKUImport,
   toPackView,
@@ -18,6 +20,11 @@ import {
   sanitizePageUrl,
   scrubSensitiveText,
 } from '../server/errorLogger.ts';
+import {
+  hashBotToken,
+  maskBotToken,
+  timingSafeEqualStrings,
+} from '../server/botToken.ts';
 import type { PackRecord, SKURecord } from '../server/types.ts';
 
 function makeFixtureSKUs(): SKURecord[] {
@@ -436,7 +443,151 @@ function runUnitTests() {
     (err: unknown) => err instanceof DomainError && err.status === 409
   );
 
-  console.log('✓ Unit & Domain tests passed (10/10)');
+  // 11. Token del Bot WhatsApp: hash SHA-256, enmascarado y comparación en tiempo constante
+  const sampleToken = 'mlv_bot_exampleTokenValue1234567890';
+  const h1 = hashBotToken(sampleToken);
+  const h2 = hashBotToken(`  ${sampleToken}  `);
+  assert.equal(h1.length, 64);
+  assert.equal(h1, h2);
+  assert.equal(timingSafeEqualStrings(h1, h2), true);
+  assert.equal(timingSafeEqualStrings(h1, hashBotToken('mlv_bot_wrong')), false);
+  const masked = maskBotToken(sampleToken);
+  assert.ok(masked.startsWith('mlv_bot_exa'));
+  assert.ok(masked.endsWith('7890'));
+  assert.equal(masked.includes('TokenValue'), false);
+
+  // 12. Punto de Venta (POS tipo Bsale): descuento físico directo, vuelto efectivo y protección de stock bloqueado
+  const posPlan = computePOSSalePlan({
+    allSkus: skus,
+    allPacks: [pack],
+    nextSequenceNumber: 1,
+    actorEmail: 'cajera@melivilu.cl',
+    input: {
+      documentType: 'boleta',
+      paymentMethod: 'efectivo',
+      customerName: 'Cliente Mesón',
+      discountCLP: 500,
+      amountPaidCLP: 25000,
+      items: [
+        { itemType: 'sku', skuId: 'sku-tika-sal', quantity: 2 }, // 2 * 1990 = 3980
+        { itemType: 'pack', packId: pack.id, quantity: 1, autoFill: true }, // 18990 -> subtotal 22970
+      ],
+    },
+  });
+  assert.equal(posPlan.sale.subtotalCLP, 22970);
+  assert.equal(posPlan.sale.totalCLP, 22470); // 22970 - 500
+  assert.equal(posPlan.sale.changeCLP, 2530); // 25000 - 22470
+  assert.equal(posPlan.sale.status, 'completada');
+  assert.equal(posPlan.skuDemand.get('sku-tika-sal'), 2);
+  assert.equal(posPlan.skuDemand.get('sku-mizo-nar'), 10); // 4 fijos + 6 FEFO de Mizo
+  const tikaMov = posPlan.movements.find((m) => m.skuId === 'sku-tika-sal');
+  assert.equal(tikaMov?.movementType, 'pos_sale');
+  assert.equal(tikaMov?.deltaFisico, -2);
+  assert.equal(tikaMov?.deltaOnline, 0);
+  assert.equal(tikaMov?.deltaFeria, 0);
+
+  // Rechaza venta POS que invada stock reservado online (sku-mizo-nar tiene 20 físico - 2 online = 18 disp.)
+  assert.throws(
+    () =>
+      computePOSSalePlan({
+        allSkus: skus,
+        allPacks: [pack],
+        nextSequenceNumber: 2,
+        input: {
+          paymentMethod: 'tarjeta',
+          items: [{ itemType: 'sku', skuId: 'sku-mizo-nar', quantity: 19 }],
+        },
+      }),
+    (err: unknown) => err instanceof DomainError && err.status === 409
+  );
+
+  // Rechaza pago en efectivo insuficiente
+  assert.throws(
+    () =>
+      computePOSSalePlan({
+        allSkus: skus,
+        allPacks: [pack],
+        nextSequenceNumber: 3,
+        input: {
+          paymentMethod: 'efectivo',
+          amountPaidCLP: 1000,
+          items: [{ itemType: 'sku', skuId: 'sku-tika-sal', quantity: 1 }],
+        },
+      }),
+    (err: unknown) => err instanceof DomainError && err.status === 400
+  );
+
+  // 13. Ajuste manual de precio en POS: permitido solo para admin (rechaza operador con 403)
+  const adminDiscountPlan = computePOSSalePlan({
+    allSkus: skus,
+    allPacks: [pack],
+    nextSequenceNumber: 4,
+    actorEmail: 'carlos.nosk@gmail.com',
+    actorRole: 'admin',
+    input: {
+      paymentMethod: 'efectivo',
+      amountPaidCLP: 20000,
+      items: [
+        { itemType: 'sku', skuId: 'sku-tika-sal', quantity: 2, unitPriceCLP: 1500 }, // lista 1990 -> 1500
+        { itemType: 'pack', packId: pack.id, quantity: 1, autoFill: true, unitPriceCLP: 16500 }, // lista 18990 -> 16500
+      ],
+    },
+  });
+  assert.equal(adminDiscountPlan.sale.subtotalCLP, 19500); // 2*1500 + 16500
+  assert.equal(adminDiscountPlan.sale.totalCLP, 19500);
+  assert.equal(adminDiscountPlan.sale.changeCLP, 500);
+  assert.equal(adminDiscountPlan.sale.items[0].unitPriceCLP, 1500);
+  assert.equal(adminDiscountPlan.sale.items[1].unitPriceCLP, 16500);
+
+  // Operador puede enviar el mismo precio de catálogo sin error, pero no modificarlo
+  const operatorSamePricePlan = computePOSSalePlan({
+    allSkus: skus,
+    allPacks: [pack],
+    nextSequenceNumber: 5,
+    actorEmail: 'operador@melivilu.cl',
+    actorRole: 'operador',
+    input: {
+      paymentMethod: 'tarjeta',
+      items: [{ itemType: 'sku', skuId: 'sku-tika-sal', quantity: 1, unitPriceCLP: 1990 }],
+    },
+  });
+  assert.equal(operatorSamePricePlan.sale.totalCLP, 1990);
+
+  assert.throws(
+    () =>
+      computePOSSalePlan({
+        allSkus: skus,
+        allPacks: [pack],
+        nextSequenceNumber: 6,
+        actorEmail: 'operador@melivilu.cl',
+        actorRole: 'operador',
+        input: {
+          paymentMethod: 'efectivo',
+          amountPaidCLP: 1500,
+          items: [{ itemType: 'sku', skuId: 'sku-tika-sal', quantity: 1, unitPriceCLP: 1500 }],
+        },
+      }),
+    (err: unknown) => err instanceof DomainError && err.status === 403
+  );
+
+  // Rechaza precio unitario negativo incluso siendo admin
+  assert.throws(
+    () =>
+      computePOSSalePlan({
+        allSkus: skus,
+        allPacks: [pack],
+        nextSequenceNumber: 7,
+        actorEmail: 'carlos.nosk@gmail.com',
+        actorRole: 'admin',
+        input: {
+          paymentMethod: 'tarjeta',
+          items: [{ itemType: 'sku', skuId: 'sku-tika-sal', quantity: 1, unitPriceCLP: -100 }],
+        },
+      }),
+    (err: unknown) => err instanceof DomainError && err.status === 400
+  );
+
+  console.log('✓ Unit & Domain tests passed (13/13)');
 }
 
 async function runHttpChecks() {
@@ -452,12 +603,21 @@ async function runHttpChecks() {
     '/api/skus',
     '/api/v1/team',
     '/api/v1/movements',
+    '/api/pos/sales',
     '/api/bot/catalog',
     '/api/v1/error-logs',
+    '/api/v1/bot-token',
   ]) {
     const res = await fetch(`${baseUrl}${protectedPath}`);
     assert.equal(res.status, 401, `Expected 401 on unauthenticated ${protectedPath}, got ${res.status}`);
   }
+
+  const invalidBotKeyRes = await fetch(`${baseUrl}/api/bot/catalog`, {
+    headers: { 'x-bot-api-key': 'mlv_bot_invalid_key_test' },
+  });
+  assert.equal(invalidBotKeyRes.status, 401);
+  const invalidBotBody = (await invalidBotKeyRes.json()) as { error?: string };
+  assert.ok(invalidBotBody.error?.includes('x-bot-api-key'));
 
   const missingHeaderLogRes = await fetch(`${baseUrl}/api/v1/error-logs`, {
     method: 'POST',
@@ -473,19 +633,33 @@ async function runHttpChecks() {
   });
   assert.equal(unauthImportRes.status, 401);
 
-  console.log('✓ Live HTTP & Auth boundary tests passed (9/9)');
+  const unauthPosSaleRes = await fetch(`${baseUrl}/api/pos/sales`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ paymentMethod: 'efectivo', items: [] }),
+  });
+  assert.equal(unauthPosSaleRes.status, 401);
+
+  const unauthPosVoidRes = await fetch(`${baseUrl}/api/pos/sales/pos-test/void`, {
+    method: 'POST',
+  });
+  assert.equal(unauthPosVoidRes.status, 401);
+
+  console.log('✓ Live HTTP & Auth boundary tests passed (14/14)');
 }
 
 async function runDbReadChecks() {
-  const [skus, packs, settings, metrics, errorLogs] = await Promise.all([
+  const [skus, packs, posSales, settings, metrics, errorLogs] = await Promise.all([
     listActiveSKUs(),
     listPackViews(true),
+    listPOSSales(5),
     getSettings(),
     getDashboardMetrics({ range: 'month', from: '', to: '' }),
     listCriticalErrorLogs({ limit: 5 }),
   ]);
   assert.ok(Array.isArray(skus));
   assert.ok(Array.isArray(packs));
+  assert.ok(Array.isArray(posSales));
   assert.ok(Array.isArray(errorLogs));
   assert.ok(typeof settings.reserveExpirationMinutes === 'number');
   assert.ok(typeof metrics.capitalCostCLP === 'number');
@@ -493,7 +667,7 @@ async function runDbReadChecks() {
   assert.ok(typeof metrics.currentAverageMarginPct === 'number');
   assert.ok(typeof metrics.activeOrdersCount === 'number');
   assert.equal(metrics.salesHistory7d?.length, 7);
-  console.log(`✓ Cloud SQL read checks passed (${skus.length} SKUs, ${packs.length} packs, ${errorLogs.length} error logs sampled)`);
+  console.log(`✓ Cloud SQL read checks passed (${skus.length} SKUs, ${packs.length} packs, ${posSales.length} POS sales, ${errorLogs.length} error logs sampled)`);
 }
 
 async function main() {

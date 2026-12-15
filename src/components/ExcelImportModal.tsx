@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -69,6 +69,16 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<BulkImportServerResult | null>(null);
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [submitting, onClose]);
 
   const activeTable = workbook ? workbook.sheets[selectedSheetIdx] ?? workbook.sheets[0] : null;
 
@@ -212,11 +222,17 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-5">
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/55 p-3 backdrop-blur-xs sm:p-5"
+      onClick={() => {
+        if (!submitting) onClose();
+      }}
+    >
       <div
         role="dialog"
         aria-modal="true"
         aria-labelledby="excel-import-title"
+        onClick={(e) => e.stopPropagation()}
         className="flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-slate-200 bg-white"
       >
         {/* Header */}
@@ -236,8 +252,9 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
           </div>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="inline-flex h-11 w-11 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 shrink-0"
+            className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-40 shrink-0"
             aria-label="Cerrar importación Excel"
           >
             <X className="h-4 w-4" />
@@ -567,7 +584,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                             defaultWeightGrams: Math.max(1, Number(e.target.value) || 35),
                           })
                         }
-                        className="mt-1 min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                        className="mt-1 min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs tabular-nums"
                       />
                     </div>
                     <div>
@@ -584,7 +601,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                             defaultMinStock: Math.max(0, Number(e.target.value) || 0),
                           })
                         }
-                        className="mt-1 min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                        className="mt-1 min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs tabular-nums"
                       />
                     </div>
                   </div>
@@ -603,7 +620,7 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
                           defaultExpirationDays: Math.max(1, Number(e.target.value) || 120),
                         })
                       }
-                      className="mt-1 min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs"
+                      className="mt-1 min-h-[38px] w-full rounded-md border border-slate-300 bg-white px-2.5 font-mono text-xs tabular-nums"
                     />
                   </div>
                 </section>
@@ -800,8 +817,9 @@ export const ExcelImportModal: React.FC<ExcelImportModalProps> = ({
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
+                disabled={submitting}
                 onClick={onClose}
-                className="min-h-[44px] rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                className="min-h-[44px] rounded-lg border border-slate-200 bg-white px-4 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
               >
                 Cancelar
               </button>

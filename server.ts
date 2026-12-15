@@ -18,6 +18,7 @@ import {
   closeFeriaSession,
   confirmOrderPayment,
   createOrder,
+  createPOSSale,
   createPack,
   createSKU,
   deletePack,
@@ -31,6 +32,7 @@ import {
   listFeriaSessions,
   listMovements,
   listOrders,
+  listPOSSales,
   listPackViews,
   openFeriaSession,
   releaseExpiredReservations,
@@ -39,8 +41,10 @@ import {
   updatePack,
   updateSettings,
   updateSKU,
+  voidPOSSale,
   type BulkSKUImportMode,
   type BulkSKUImportRow,
+  type CreatePOSSaleInput,
   type PackRuleInput,
 } from './server/repository.ts';
 import type { OrderChannel, PackRecord, SKURecord, SystemSettings } from './server/types.ts';
@@ -57,6 +61,7 @@ import {
   type CreateCriticalErrorInput,
 } from './server/errorLogger.ts';
 import { adminAuth } from './src/lib/firebase-admin.ts';
+import { getBotTokenStatus, revokeBotToken, rotateBotToken } from './server/botToken.ts';
 
 dotenv.config();
 
@@ -72,12 +77,19 @@ const GO_FILE_ALLOWLIST: Record<string, string> = {
 };
 
 let lastExpirationSweepMs = 0;
+let inFlightExpirationSweep: Promise<void> | null = null;
 async function sweepExpiredIfDue() {
   const now = Date.now();
-  if (now - lastExpirationSweepMs > 30_000) {
-    lastExpirationSweepMs = now;
-    await releaseExpiredReservations();
+  if (now - lastExpirationSweepMs <= 30_000) return;
+  if (!inFlightExpirationSweep) {
+    inFlightExpirationSweep = releaseExpiredReservations()
+      .then(() => undefined)
+      .finally(() => {
+        lastExpirationSweepMs = Date.now();
+        inFlightExpirationSweep = null;
+      });
   }
+  await inFlightExpirationSweep;
 }
 
 function sendRouteError(res: express.Response, err: unknown, fallbackMessage: string) {
@@ -85,8 +97,8 @@ function sendRouteError(res: express.Response, err: unknown, fallbackMessage: st
     res.status(err.status).json({ error: err.message });
     return;
   }
-  const msg = err instanceof Error ? err.message : fallbackMessage;
-  res.status(500).json({ error: msg || fallbackMessage });
+  console.error(fallbackMessage, err);
+  res.status(500).json({ error: fallbackMessage });
 }
 
 async function startServer() {
@@ -197,6 +209,34 @@ async function startServer() {
       res.json({ ok: true });
     } catch (err) {
       sendRouteError(res, err, 'Error reiniciando bodega');
+    }
+  });
+
+  // --- Token de Acceso para Bot WhatsApp (Solo Admin) ---
+  app.get('/api/v1/bot-token', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      const status = await getBotTokenStatus();
+      res.json(status);
+    } catch (err) {
+      sendRouteError(res, err, 'Error consultando estado del token del bot');
+    }
+  });
+
+  app.post('/api/v1/bot-token/rotate', requireAuth, requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await rotateBotToken(req.user?.email || '');
+      res.status(201).json(result);
+    } catch (err) {
+      sendRouteError(res, err, 'No se pudo generar el token del bot');
+    }
+  });
+
+  app.delete('/api/v1/bot-token', requireAuth, requireAdmin, async (_req, res) => {
+    try {
+      await revokeBotToken();
+      res.json({ revoked: true });
+    } catch (err) {
+      sendRouteError(res, err, 'No se pudo revocar el token del bot');
     }
   });
 
@@ -538,6 +578,40 @@ async function startServer() {
     }
   });
 
+  // --- Punto de Venta (POS tipo Bsale) ---
+  app.get('/api/pos/sales', requireAuth, async (req, res) => {
+    try {
+      const limit = Number(req.query.limit) || 100;
+      const sales = await listPOSSales(limit);
+      res.json({ sales });
+    } catch (err) {
+      sendRouteError(res, err, 'Error cargando ventas POS');
+    }
+  });
+
+  app.post('/api/pos/sales', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const actorRole = req.user?.role === 'admin' ? 'admin' : 'operador';
+      const sale = await createPOSSale(
+        req.body as CreatePOSSaleInput,
+        req.user?.email || '',
+        actorRole
+      );
+      res.status(201).json({ sale });
+    } catch (err) {
+      sendRouteError(res, err, 'No se pudo procesar la venta en el punto de venta');
+    }
+  });
+
+  app.post('/api/pos/sales/:id/void', requireAuth, async (req: AuthenticatedRequest, res) => {
+    try {
+      const sale = await voidPOSSale(req.params.id, req.user?.email || '');
+      res.json({ sale });
+    } catch (err) {
+      sendRouteError(res, err, 'No se pudo anular la venta POS');
+    }
+  });
+
   // --- Endpoints Bot WhatsApp con IA (listos para conectar API del bot luego) ---
   app.get('/api/bot/catalog', requireBotOrAuth, async (_req, res) => {
     try {
@@ -636,25 +710,29 @@ async function startServer() {
   });
 
   // --- Inspector de Código Go & SQL ---
-  app.get('/api/architecture/files', requireAuth, (req, res) => {
-    const requested = typeof req.query.file === 'string' ? req.query.file : '';
-    if (!requested) {
-      res.json({ files: Object.keys(GO_FILE_ALLOWLIST) });
-      return;
+  app.get('/api/architecture/files', requireAuth, async (req, res) => {
+    try {
+      const requested = typeof req.query.file === 'string' ? req.query.file : '';
+      if (!requested) {
+        res.json({ files: Object.keys(GO_FILE_ALLOWLIST) });
+        return;
+      }
+      const relPath = GO_FILE_ALLOWLIST[requested];
+      if (!relPath) {
+        res.status(404).json({ error: 'Archivo no disponible' });
+        return;
+      }
+      const baseDir = path.resolve(process.cwd(), 'go-backend');
+      const resolved = path.resolve(process.cwd(), relPath);
+      if (!resolved.startsWith(baseDir + path.sep)) {
+        res.status(403).json({ error: 'Ruta fuera de alcance' });
+        return;
+      }
+      const content = await fs.promises.readFile(resolved, 'utf8');
+      res.json({ file: requested, content });
+    } catch (err) {
+      sendRouteError(res, err, 'No se pudo leer el archivo solicitado');
     }
-    const relPath = GO_FILE_ALLOWLIST[requested];
-    if (!relPath) {
-      res.status(404).json({ error: 'Archivo no disponible' });
-      return;
-    }
-    const baseDir = path.resolve(process.cwd(), 'go-backend');
-    const resolved = path.resolve(process.cwd(), relPath);
-    if (!resolved.startsWith(baseDir + path.sep)) {
-      res.status(403).json({ error: 'Ruta fuera de alcance' });
-      return;
-    }
-    const content = fs.readFileSync(resolved, 'utf8');
-    res.json({ file: requested, content });
   });
 
   if (process.env.NODE_ENV !== 'production') {

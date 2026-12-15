@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUpDown,
@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   Search,
+  ShoppingCart,
   SlidersHorizontal,
   Trash2,
   Upload,
@@ -25,6 +26,7 @@ interface InventoryViewProps {
   movements: StockMovement[];
   settings: SystemSettings;
   userRole?: 'admin' | 'operador';
+  onOpenPos?: () => void;
   onRefresh: () => Promise<void>;
 }
 
@@ -37,6 +39,8 @@ const MOVEMENT_LABELS: Record<StockMovement['movementType'], string> = {
   feria_load: 'Carga a Feria',
   feria_sale: 'Venta Feria (-)',
   feria_return: 'Retorno Feria',
+  pos_sale: 'Venta POS (-)',
+  pos_void: 'Anulación POS (+)',
 };
 
 export const InventoryView: React.FC<InventoryViewProps> = ({
@@ -44,6 +48,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   movements,
   settings,
   userRole = 'operador',
+  onOpenPos,
   onRefresh,
 }) => {
   const [subTab, setSubTab] = useState<'catalog' | 'kardex'>('catalog');
@@ -88,6 +93,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
   });
   const [skuError, setSkuError] = useState<string | null>(null);
   const [savingSKU, setSavingSKU] = useState(false);
+
+  useEffect(() => {
+    if (!adjustTarget && !showSKUModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (adjustTarget && !savingAdjust) setAdjustTarget(null);
+        else if (showSKUModal && !savingSKU) setShowSKUModal(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [adjustTarget, showSKUModal, savingAdjust, savingSKU]);
 
   const effectiveMin = (s: SKU) => (s.minStock > 0 ? s.minStock : settings.globalMinStockThreshold);
 
@@ -347,41 +364,49 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
   return (
     <div className="space-y-6">
-      <section className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Valorización Costo Bodega</p>
-          <p className="mt-2 font-mono text-xl font-semibold text-slate-900 tabular-nums sm:text-2xl">
-            {formatCLP(metrics.totalCostCLP)}
-          </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+      <section className="grid grid-cols-2 gap-3 sm:gap-4 lg:grid-cols-4">
+        <div className="flex h-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div>
+            <p className="text-xs font-medium text-slate-500">Valorización Costo Bodega</p>
+            <p className="mt-2 font-mono text-lg sm:text-2xl font-semibold text-slate-900 tabular-nums">
+              {formatCLP(metrics.totalCostCLP)}
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-slate-500 tabular-nums">
             Venta potencial: {formatCLP(metrics.totalRetailCLP)}
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Disponible Online / Bot</p>
-          <p className="mt-2 font-mono text-xl font-semibold text-emerald-700 tabular-nums sm:text-2xl">
-            {metrics.totalAvailableUnits} u.
-          </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+        <div className="flex h-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div>
+            <p className="text-xs font-medium text-slate-500">Disponible Online / Bot</p>
+            <p className="mt-2 font-mono text-lg sm:text-2xl font-semibold text-emerald-700 tabular-nums">
+              {metrics.totalAvailableUnits} u.
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-slate-500 tabular-nums">
             {skus.length} SKUs activos en catálogo
           </p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Reservado Online</p>
-          <p className="mt-2 font-mono text-xl font-semibold text-amber-700 tabular-nums sm:text-2xl">
-            {metrics.totalOnlineReserved} u.
-          </p>
-          <p className="mt-1 text-xs text-slate-500">Pendiente de validación de pago</p>
+        <div className="flex h-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div>
+            <p className="text-xs font-medium text-slate-500">Reservado Online</p>
+            <p className="mt-2 font-mono text-lg sm:text-2xl font-semibold text-amber-700 tabular-nums">
+              {metrics.totalOnlineReserved} u.
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-slate-500">Pendiente de validación de pago</p>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Asignado a Feria Colina</p>
-          <p className="mt-2 font-mono text-xl font-semibold text-slate-900 tabular-nums sm:text-2xl">
-            {metrics.totalFeriaUnits} u.
-          </p>
-          <p className="mt-1 text-xs text-slate-500 tabular-nums">
+        <div className="flex h-full flex-col justify-between rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
+          <div>
+            <p className="text-xs font-medium text-slate-500">Asignado a Feria Colina</p>
+            <p className="mt-2 font-mono text-lg sm:text-2xl font-semibold text-slate-900 tabular-nums">
+              {metrics.totalFeriaUnits} u.
+            </p>
+          </div>
+          <p className="mt-2 text-xs text-slate-500 tabular-nums">
             {metrics.lowStockCount > 0
               ? `${metrics.lowStockCount} SKU(s) bajo stock mínimo`
               : 'Todos los SKUs sobre mínimo'}
@@ -389,33 +414,68 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
         </div>
       </section>
 
-      {/* Selector Catálogo vs Kardex */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="inline-flex rounded-lg bg-slate-200/70 p-1">
+      {/* Selector Catálogo vs Kardex + Barra de acciones */}
+      <div className="flex flex-col gap-3 rounded-xl border border-slate-200 bg-white p-3.5 sm:p-4 lg:flex-row lg:items-center lg:justify-between">
+        <div className="inline-flex w-fit rounded-lg bg-slate-100 p-1">
           <button
             type="button"
             onClick={() => setSubTab('catalog')}
-            className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-4 py-1.5 text-xs font-semibold transition-colors ${
-              subTab === 'catalog' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            className={`inline-flex h-9 items-center gap-2 rounded-md px-3.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'catalog' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <Package className="h-3.5 w-3.5" />
-            <span>Catálogo y Stock ({skus.length})</span>
+            <Package className="h-3.5 w-3.5 shrink-0" />
+            <span>Catálogo ({skus.length})</span>
           </button>
           <button
             type="button"
             onClick={() => setSubTab('kardex')}
-            className={`inline-flex min-h-[40px] items-center gap-2 rounded-md px-4 py-1.5 text-xs font-semibold transition-colors ${
-              subTab === 'kardex' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+            className={`inline-flex h-9 items-center gap-2 rounded-md px-3.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+              subTab === 'kardex' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            <History className="h-3.5 w-3.5" />
-            <span>Historial Kardex ({movements.length})</span>
+            <History className="h-3.5 w-3.5 shrink-0" />
+            <span>Kardex ({movements.length})</span>
           </button>
         </div>
 
         {subTab === 'catalog' && (
           <div className="flex flex-wrap items-center gap-2">
+            {onOpenPos && (
+              <button
+                type="button"
+                onClick={onOpenPos}
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-600 bg-white px-3 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 whitespace-nowrap shrink-0"
+              >
+                <ShoppingCart className="h-3.5 w-3.5 shrink-0" />
+                <span>Venta</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void exportInventoryToExcel(filteredSKUs, effectiveMin)}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+              title="Descargar libro Excel (.xlsx) con el catálogo filtrado"
+            >
+              <Download className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+              <span>Excel</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleExportCSV}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0"
+            >
+              <Download className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+              <span>CSV</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowExcelImport(true)}
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap shrink-0"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-700 shrink-0" />
+              <span>Importar Excel</span>
+            </button>
             {userRole === 'admin' && skus.length > 0 && (
               <button
                 type="button"
@@ -423,43 +483,18 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   setRowDeleteError(null);
                   setConfirmWipeCatalog((v) => !v);
                 }}
-                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3.5 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>Vaciar catálogo</span>
+                <Trash2 className="h-3.5 w-3.5 shrink-0" />
+                <span>Vaciar</span>
               </button>
             )}
             <button
               type="button"
-              onClick={() => void exportInventoryToExcel(filteredSKUs, effectiveMin)}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-              title="Descargar libro Excel (.xlsx) con el catálogo filtrado"
-            >
-              <Download className="h-4 w-4 text-slate-500" />
-              <span>Exportar Excel</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleExportCSV}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
-            >
-              <Download className="h-4 w-4 text-slate-400" />
-              <span>CSV</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowExcelImport(true)}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 whitespace-nowrap"
-            >
-              <FileSpreadsheet className="h-4 w-4 text-emerald-700" />
-              <span>Importar Excel</span>
-            </button>
-            <button
-              type="button"
               onClick={openCreateModal}
-              className="inline-flex min-h-[44px] items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap"
+              className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 whitespace-nowrap shrink-0"
             >
-              <Plus className="h-4 w-4" />
+              <Plus className="h-4 w-4 shrink-0" />
               <span>Nuevo SKU</span>
             </button>
           </div>
@@ -521,26 +556,85 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       {subTab === 'catalog' ? (
         <section className="rounded-xl border border-slate-200 bg-white p-4 sm:p-5">
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-            <div className="relative flex-1 lg:max-w-sm">
-              <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Buscar por marca, sabor o código SKU..."
-                className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-3.5 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
-              />
+          <div className="space-y-3">
+            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                <input
+                  type="text"
+                  inputMode="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Buscar por marca, sabor o código SKU..."
+                  className="h-11 w-full rounded-lg border border-slate-300 bg-white pl-10 pr-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    aria-label="Limpiar búsqueda"
+                    className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setAlertFilter('all')}
+                    className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      alertFilter === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Todos
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAlertFilter('low')}
+                    className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      alertFilter === 'low' ? 'bg-white text-amber-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Bajo mínimo
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAlertFilter('expiring')}
+                    className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                      alertFilter === 'expiring' ? 'bg-white text-red-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Vence ≤ {settings.expirationAlertDays}d
+                  </button>
+                </div>
+
+                <div className="inline-flex h-11 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5">
+                  <ArrowUpDown className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <select
+                    aria-label="Ordenar inventario"
+                    value={sortBy}
+                    onChange={(e) => setSortBy(e.target.value as 'brand' | 'fefo' | 'low_stock')}
+                    className="h-full bg-transparent text-xs font-medium text-slate-700 focus:outline-none"
+                  >
+                    <option value="brand">Orden: Marca A-Z</option>
+                    <option value="fefo">Orden: Vencimiento FEFO</option>
+                    <option value="low_stock">Orden: Menor disponible</option>
+                  </select>
+                </div>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
+            {brands.length > 1 && (
               <div className="flex items-center gap-1 overflow-x-auto rounded-lg bg-slate-100 p-1">
                 {brands.map((b) => (
                   <button
                     key={b}
                     type="button"
                     onClick={() => setBrandFilter(b)}
-                    className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                    className={`h-9 rounded-md px-3 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                       brandFilter === b
                         ? 'bg-white text-slate-900 shadow-xs'
                         : 'text-slate-600 hover:text-slate-900'
@@ -550,51 +644,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                   </button>
                 ))}
               </div>
-
-              <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-                <button
-                  type="button"
-                  onClick={() => setAlertFilter('all')}
-                  className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    alertFilter === 'all' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  Todos
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAlertFilter('low')}
-                  className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    alertFilter === 'low' ? 'bg-white text-amber-800 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  Bajo mínimo
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setAlertFilter('expiring')}
-                  className={`min-h-[36px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
-                    alertFilter === 'expiring' ? 'bg-white text-red-700 shadow-xs' : 'text-slate-600'
-                  }`}
-                >
-                  Vence ≤ {settings.expirationAlertDays}d
-                </button>
-              </div>
-
-              <div className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5">
-                <ArrowUpDown className="h-3.5 w-3.5 text-slate-400" />
-                <select
-                  aria-label="Ordenar inventario"
-                  value={sortBy}
-                  onChange={(e) => setSortBy(e.target.value as 'brand' | 'fefo' | 'low_stock')}
-                  className="min-h-[40px] bg-transparent text-xs font-medium text-slate-700 focus:outline-none"
-                >
-                  <option value="brand">Orden: Marca A-Z</option>
-                  <option value="fefo">Orden: Vencimiento FEFO</option>
-                  <option value="low_stock">Orden: Menor disponible</option>
-                </select>
-              </div>
-            </div>
+            )}
           </div>
 
           {filteredSKUs.length === 0 ? (
@@ -712,21 +762,21 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                           )}
                         </td>
 
-                        <td className="py-3.5 pl-3 text-right">
+                        <td className="py-3.5 pl-3 text-right whitespace-nowrap">
                           {rowDeleteConfirmId === sku.id ? (
                             <div className="inline-flex items-center justify-end gap-1.5">
                               <button
                                 type="button"
                                 disabled={deletingSkuId === sku.id}
                                 onClick={() => void handleArchiveSKU(sku.id, false)}
-                                className="min-h-[44px] rounded-lg bg-red-600 px-3 text-xs font-semibold text-white hover:bg-red-700"
+                                className="h-10 rounded-lg bg-red-600 px-3 text-xs font-semibold text-white hover:bg-red-700"
                               >
                                 {deletingSkuId === sku.id ? '...' : 'Sí, borrar'}
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setRowDeleteConfirmId(null)}
-                                className="min-h-[44px] rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600"
+                                className="h-10 rounded-lg border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600"
                               >
                                 No
                               </button>
@@ -741,7 +791,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                   setAdjustReason('Reposición proveedor');
                                   setAdjustError(null);
                                 }}
-                                className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
                               >
                                 <SlidersHorizontal className="h-3.5 w-3.5 text-slate-500" />
                                 <span>Stock</span>
@@ -749,7 +799,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                               <button
                                 type="button"
                                 onClick={() => openEditModal(sku)}
-                                className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
                                 aria-label={`Editar ${sku.name}`}
                               >
                                 <Pencil className="h-3.5 w-3.5" />
@@ -760,7 +810,7 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
                                   setRowDeleteError(null);
                                   setRowDeleteConfirmId(sku.id);
                                 }}
-                                className="inline-flex h-11 w-11 items-center justify-center rounded-lg border border-slate-200 bg-white text-red-600 hover:bg-red-50"
+                                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-slate-200 bg-white text-red-600 hover:bg-red-50"
                                 aria-label={`Eliminar ${sku.name}`}
                               >
                                 <Trash2 className="h-3.5 w-3.5" />
@@ -783,12 +833,23 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
             <div className="relative flex-1 sm:max-w-sm">
               <Search className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <input
-                type="search"
+                type="text"
+                inputMode="search"
                 value={kardexSearch}
                 onChange={(e) => setKardexSearch(e.target.value)}
                 placeholder="Buscar en Kardex por producto, nota o usuario..."
-                className="min-h-[44px] w-full rounded-lg border border-slate-300 bg-white pl-10 pr-3.5 text-sm"
+                className="h-11 w-full rounded-lg border border-slate-300 bg-white pl-10 pr-9 text-sm focus:border-emerald-600 focus:outline-none"
               />
+              {kardexSearch && (
+                <button
+                  type="button"
+                  onClick={() => setKardexSearch('')}
+                  aria-label="Limpiar búsqueda Kardex"
+                  className="absolute right-2 top-1/2 inline-flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-slate-700"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              )}
             </div>
 
             <select
@@ -860,8 +921,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       {/* Modal: Ajustar Stock */}
       {adjustTarget && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6">
+        <div
+          onClick={() => !savingAdjust && setAdjustTarget(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-6"
+          >
             <div className="flex items-start justify-between gap-4">
               <div>
                 <h3 className="text-base font-semibold text-slate-900">Ajustar stock físico</h3>
@@ -969,8 +1036,14 @@ export const InventoryView: React.FC<InventoryViewProps> = ({
 
       {/* Modal: Crear / Editar / Archivar SKU */}
       {showSKUModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs">
-          <div className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-6">
+        <div
+          onClick={() => !savingSKU && setShowSKUModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90vh] w-full max-w-lg overflow-y-auto rounded-xl border border-slate-200 bg-white p-6"
+          >
             <div className="flex items-start justify-between gap-4">
               <h3 className="text-base font-semibold text-slate-900">
                 {editingSKUId ? 'Editar SKU' : 'Agregar nuevo SKU al catálogo'}
